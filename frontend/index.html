@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CloudPulse – Cloud Infrastructure Monitoring & Load Testing Dashboard</title>
+  <meta name="description" content="Educational cloud infrastructure observation and load testing platform for AWS ALB, dual FastAPI backends, PostgreSQL and Redis." />
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
+
+  <!-- Stylesheets -->
+  <link rel="stylesheet" href="css/variables.css" />
+  <link rel="stylesheet" href="css/themes.css" />
+  <link rel="stylesheet" href="css/base.css" />
+  <link rel="stylesheet" href="css/layout.css" />
+  <link rel="stylesheet" href="css/components.css" />
+</head>
+<body>
+  <!-- Topbar Header -->
+  <header class="topbar">
+    <div class="brand" onclick="window.location.hash='#overview'">
+      <div class="brand-icon">CP</div>
+      <div style="display: flex; flex-direction: column;">
+        <span class="brand-name">CloudPulse</span>
+        <span style="font-size: 10px; color: var(--text-muted); margin-top: -3px;">Cloud Architecture & Load Testing</span>
+      </div>
+      <span class="brand-badge">FYP-I</span>
+    </div>
+
+    <!-- Cluster Status Center -->
+    <div class="topbar-status">
+      <div class="status-pill">
+        <span id="topbar-ws-dot" class="status-indicator-dot online"></span>
+        <span id="topbar-ws-text" class="mono">WS Connected</span>
+      </div>
+      <div class="status-pill">
+        <span class="text-secondary">Backends:</span>
+        <span id="topbar-backends-text" class="mono text-cyan">2 Active (:8001, :8002)</span>
+      </div>
+      <div class="status-pill">
+        <span class="text-secondary">Data Tier:</span>
+        <span class="mono text-success">PG + Redis OK</span>
+      </div>
+    </div>
+
+    <!-- Action Buttons -->
+    <div class="topbar-actions">
+      <!-- Demo Mode Toggle for Immediate UI Testing -->
+      <button id="btn-toggle-demo" class="btn btn-outline btn-sm" title="Toggle standalone simulation mode to preview all UI metrics">
+        <span>🧪 Preview Demo</span>
+      </button>
+
+      <!-- Access Token Button -->
+      <button id="btn-open-token-modal" class="btn btn-secondary btn-sm">
+        <span>🔑 Token:</span>
+        <span id="badge-auth-status" class="badge badge-instance-unknown">Public Mode</span>
+      </button>
+
+      <!-- Theme Switcher -->
+      <button id="btn-toggle-theme" class="btn btn-secondary btn-sm" title="Toggle Dark/Light theme">
+        🌙 Dark
+      </button>
+    </div>
+  </header>
+
+  <!-- Navigation Bar (Hash Router) -->
+  <nav class="subnav">
+    <a href="#overview" class="nav-link active">⚡ Overview</a>
+    <a href="#loadtest" class="nav-link">🚀 Load Testing</a>
+    <a href="#requests" class="nav-link">📋 Live Requests</a>
+    <a href="#instances" class="nav-link">🏢 Backend Instances</a>
+    <a href="#database" class="nav-link">🗄️ Database</a>
+    <a href="#cache" class="nav-link">⚡ Redis Cache</a>
+    <a href="#analytics" class="nav-link">📈 Analytics</a>
+    <a href="#cloud" class="nav-link">☁️ Cloud (AWS)</a>
+  </nav>
+
+  <!-- Main View Container -->
+  <main class="main-content">
+    <section id="view-overview" class="view-section"></section>
+    <section id="view-loadtest" class="view-section hidden"></section>
+    <section id="view-requests" class="view-section hidden"></section>
+    <section id="view-instances" class="view-section hidden"></section>
+    <section id="view-database" class="view-section hidden"></section>
+    <section id="view-cache" class="view-section hidden"></section>
+    <section id="view-analytics" class="view-section hidden"></section>
+    <section id="view-cloud" class="view-section hidden"></section>
+  </main>
+
+  <!-- Access Token Prompt Modal (Section 4.7) -->
+  <div id="modal-token" class="modal-overlay">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 class="modal-title">🔐 CloudPulse Access Token</h2>
+        <button id="btn-close-token-modal" class="btn btn-outline btn-sm">✕</button>
+      </div>
+      <form id="form-token">
+        <div class="modal-body">
+          <p style="font-size: var(--font-sm); color: var(--text-secondary); margin-bottom: var(--space-4);">
+            Enter your <code class="mono">CLOUDPULSE_ACCESS_TOKEN</code> to unlock monitoring telemetry, CRUD actions, load testing controls, and live WebSocket metrics. The token is stored in <code class="mono">sessionStorage</code> and never saved in code.
+          </p>
+          <div class="form-group">
+            <label class="form-label" for="input-access-token">Secret Access Token</label>
+            <input id="input-access-token" type="password" class="form-input" placeholder="Enter CLOUDPULSE_ACCESS_TOKEN..." autocomplete="off" />
+          </div>
+          <div class="callout callout-info" style="margin-bottom: 0;">
+            <div>
+              <strong class="callout-title">Public Endpoints</strong>
+              <p style="font-size: var(--font-xs); margin-top: 2px;">
+                Health check (<code class="mono">/api/health</code>), instance info (<code class="mono">/api/instance-info</code>), and public data queries remain publicly accessible without a token.
+              </p>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="submit" class="btn btn-primary">Save Token</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Footer -->
+  <footer class="footer">
+    <div>
+      <span><strong>CloudPulse</strong> · Educational Cloud Infrastructure Dashboard</span>
+      <span style="margin: 0 var(--space-2);">·</span>
+      <span>University Final Year Project (Shafeeq · FYP-I)</span>
+    </div>
+    <div class="mono" style="font-size: 11px;">
+      <span>FastAPI · PostgreSQL · Redis · Locust · AWS ALB</span>
+    </div>
+  </footer>
+
+  <!-- Vendored Local Libraries (No CDN per Section 2) -->
+  <script src="assets/vendor/chart.umd.min.js"></script>
+
+  <!-- Application Entry Point (Vanilla JS ES Module) -->
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
