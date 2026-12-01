@@ -1,0 +1,23 @@
+# CloudPulse static-only variant (NGINX_VARIANT=static).
+# Serves the dashboard files and nothing else: no upstream, no /api/ or /ws/ proxy
+# (those paths return 404). Use this on a host that only serves the web files.
+#
+# Rendered by the nginx image's envsubst step into /etc/nginx/conf.d/static.conf.
+# Only ${VPC_CIDR} is substituted; nginx's own $variables are left alone.
+
+server {
+    listen 80;
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # Behind an ALB the TCP peer is the load balancer. Trust X-Forwarded-For only from the
+    # VPC range so logs show the real client and a client cannot spoof its address.
+    set_real_ip_from ${VPC_CIDR};
+    real_ip_header X-Forwarded-For;
+    real_ip_recursive on;
+
+    include /etc/nginx/snippets/security-headers.conf;
+    include /etc/nginx/snippets/static-files.conf;
+}

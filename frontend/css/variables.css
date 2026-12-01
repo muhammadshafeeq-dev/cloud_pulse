@@ -37,10 +37,10 @@
   --status-info: #0ea5e9;
   --status-info-bg: rgba(14, 165, 233, 0.15);
 
-  /* Typography Colors */
+  /* Typography Colors (>= 4.5:1 contrast on dark surfaces) */
   --text-primary: #f8fafc;
-  --text-secondary: #94a3b8;
-  --text-muted: #64748b;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
   --text-inverse: #0f172a;
 
   /* Borders & Dividers */

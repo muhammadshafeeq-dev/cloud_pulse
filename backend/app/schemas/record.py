@@ -3,41 +3,46 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import ConfigDict, Field
+
+from backend.app.schemas.common import ContractModel
+
+RecordSource = Literal["seed", "manual", "load_test"]
 
 
-class RecordCreate(BaseModel):
-    name: str
-    description: Optional[str] = None
+class RecordCreate(ContractModel):
+    name: str = Field(min_length=1, max_length=200)
+    description: Optional[str] = Field(default=None, max_length=2000)
     value: float
-    category: str
-    source: str = "manual"
+    category: str = Field(min_length=1, max_length=100)
+    source: RecordSource = "manual"
 
 
-class RecordUpdate(BaseModel):
-    name: Optional[str] = None
-    description: Optional[str] = None
+class RecordUpdate(ContractModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    description: Optional[str] = Field(default=None, max_length=2000)
     value: Optional[float] = None
-    category: Optional[str] = None
-    source: Optional[str] = None
+    category: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    source: Optional[RecordSource] = None
 
 
-class RecordResponse(BaseModel):
+class RecordResponse(ContractModel):
+    # from_attributes lets the ORM object be returned directly.
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
+
     id: int
     name: str
     description: Optional[str] = None
     value: float
     category: str
-    source: str
+    source: RecordSource
     created_at: datetime
     updated_at: Optional[datetime] = None
 
-    model_config = {"from_attributes": True}
 
-
-class RecordListResponse(BaseModel):
+class RecordListResponse(ContractModel):
     items: List[RecordResponse]
     total: int
     page: int

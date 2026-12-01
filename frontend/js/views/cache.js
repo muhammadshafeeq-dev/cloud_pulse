@@ -6,7 +6,7 @@
 import { state } from '../state.js';
 import { api } from '../api.js';
 import { charts } from '../charts.js';
-import { formatNumber, formatDuration, setText, showToast } from '../utils.js';
+import { formatNumber, formatDuration, setText, showToast, fmt, showError, clearError } from '../utils.js';
 
 export class CacheView {
   constructor() {
@@ -20,6 +20,7 @@ export class CacheView {
     this._setupListeners();
     this._initChart();
     this._subscribeState();
+    this.paint();
     this._refreshCache();
   }
 
@@ -50,6 +51,7 @@ export class CacheView {
       </div>
 
       <!-- Namespace Partitioning Architecture Callout (Section 4.4 Requirement) -->
+      <div id="cache-error-slot"></div>
       <div class="callout callout-info">
         <div>
           <strong class="callout-title">Architectural Rule: Strict Cache vs Metric Namespace Separation</strong>
@@ -74,21 +76,21 @@ export class CacheView {
           <div class="grid-cols-2" style="margin-bottom: var(--space-3);">
             <div class="card" style="padding: var(--space-2); background: var(--bg-surface-elevated);">
               <span class="card-label">Cache Hit Ratio</span>
-              <div id="cache-app-ratio" class="card-value text-success" style="font-size: var(--font-xl);">0.0%</div>
+              <div id="cache-app-ratio" class="card-value" style="font-size: var(--font-xl);">-</div>
               <div class="card-subtext">Hits / (Hits + Misses)</div>
             </div>
             <div class="card" style="padding: var(--space-2); background: var(--bg-surface-elevated);">
               <span class="card-label">Avg Cache Latency</span>
-              <div id="cache-app-latency" class="card-value" style="font-size: var(--font-xl);">1.8 ms</div>
+              <div id="cache-app-latency" class="card-value" style="font-size: var(--font-xl);">-</div>
               <div class="card-subtext">Direct RAM retrieval</div>
             </div>
           </div>
 
           <div style="display: flex; justify-content: space-between; font-size: var(--font-sm); padding: var(--space-3) 0; border-top: 1px solid var(--border-subtle);">
-            <span>Hits: <strong id="cache-app-hits" class="mono text-success">0</strong></span>
-            <span>Misses: <strong id="cache-app-misses" class="mono text-danger">0</strong></span>
-            <span>Bypasses: <strong id="cache-app-bypasses" class="mono text-muted">0</strong></span>
-            <span>Hot Keys: <strong id="cache-app-keys" class="mono text-cyan">0 active</strong></span>
+            <span>Hits: <strong id="cache-app-hits" class="mono text-success">-</strong></span>
+            <span>Misses: <strong id="cache-app-misses" class="mono text-danger">-</strong></span>
+            <span>Bypasses: <strong id="cache-app-bypasses" class="mono text-muted">-</strong></span>
+            <span>Hot Keys: <strong id="cache-app-keys" class="mono text-cyan">-</strong></span>
           </div>
         </div>
 
@@ -105,12 +107,12 @@ export class CacheView {
           <div class="grid-cols-2" style="margin-bottom: var(--space-3);">
             <div class="card" style="padding: var(--space-2); background: var(--bg-surface-elevated);">
               <span class="card-label">Used Memory</span>
-              <div id="redis-native-mem" class="card-value" style="font-size: var(--font-xl);">14.2 MB</div>
-              <div class="card-subtext">Peak: <span id="redis-native-peak" class="mono">18.5 MB</span></div>
+              <div id="redis-native-mem" class="card-value" style="font-size: var(--font-xl);">-</div>
+              <div class="card-subtext">Peak: <span id="redis-native-peak" class="mono">-</span></div>
             </div>
             <div class="card" style="padding: var(--space-2); background: var(--bg-surface-elevated);">
               <span class="card-label">Connected Clients</span>
-              <div id="redis-native-clients" class="card-value" style="font-size: var(--font-xl);">2</div>
+              <div id="redis-native-clients" class="card-value" style="font-size: var(--font-xl);">-</div>
               <div class="card-subtext">Backend connection pool</div>
             </div>
           </div>
@@ -118,19 +120,19 @@ export class CacheView {
           <div style="display: flex; flex-direction: column; gap: var(--space-2); font-size: var(--font-xs); padding: var(--space-2) 0; border-top: 1px solid var(--border-subtle);">
             <div style="display: flex; justify-content: space-between;">
               <span class="text-secondary">Engine Version:</span>
-              <strong id="redis-native-ver" class="mono">Redis 7.2-alpine</strong>
+              <strong id="redis-native-ver" class="mono">-</strong>
             </div>
             <div style="display: flex; justify-content: space-between;">
               <span class="text-secondary">Server Keyspace Hits:</span>
-              <strong id="redis-native-keyspace-hits" class="mono text-success">0</strong>
+              <strong id="redis-native-keyspace-hits" class="mono text-success">-</strong>
             </div>
             <div style="display: flex; justify-content: space-between;">
               <span class="text-secondary">Server Keyspace Misses:</span>
-              <strong id="redis-native-keyspace-misses" class="mono text-danger">0</strong>
+              <strong id="redis-native-keyspace-misses" class="mono text-danger">-</strong>
             </div>
             <div style="display: flex; justify-content: space-between;">
               <span class="text-secondary">Evicted Keys (volatile-lru policy):</span>
-              <strong id="redis-native-evicted" class="mono text-warning">0</strong>
+              <strong id="redis-native-evicted" class="mono text-warning">-</strong>
             </div>
           </div>
         </div>
@@ -141,8 +143,8 @@ export class CacheView {
         <div class="card-header">
           <div>
             <span class="card-label">Live Benchmark: Cached vs Uncached Aggregate Query</span>
-            <p style="font-size: var(--font-xs); color: var(--text-secondary); margin-top: 2px;">
-              Executes the exact same query across 50,000+ rows. Notice the ~50x speed difference!
+            <p id="bench-speedup-note" style="font-size: var(--font-xs); color: var(--text-secondary); margin-top: 2px;">
+              Executes the exact same aggregate query across test_records. Run both queries to compare measured latency.
             </p>
           </div>
           <div style="display: flex; gap: var(--space-3);">
@@ -166,20 +168,20 @@ export class CacheView {
             <div class="card" style="padding: var(--space-4); background: var(--bg-surface-elevated);">
               <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: var(--space-2);">
                 <strong style="font-size: var(--font-sm);">Last Cached Query</strong>
-                <span id="bench-cached-badge" class="badge badge-cache-hit">HIT (1.8 ms)</span>
+                <span id="bench-cached-badge" class="badge badge-instance-unknown">-</span>
               </div>
               <p style="font-size: var(--font-xs); color: var(--text-muted); margin: 0;">
-                Fetched from Redis RAM in <strong id="bench-cached-ms" class="mono text-success">1.8 ms</strong>. Zero database disk I/O.
+                Server: <strong id="bench-cached-server-ms" class="mono text-success">-</strong> | Browser RTT: <strong id="bench-cached-ms" class="mono text-cyan">-</strong>
               </p>
             </div>
 
             <div class="card" style="padding: var(--space-4); background: var(--bg-surface-elevated);">
               <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: var(--space-2);">
                 <strong style="font-size: var(--font-sm);">Last Uncached Query</strong>
-                <span id="bench-uncached-badge" class="badge badge-cache-miss">MISS (125.4 ms)</span>
+                <span id="bench-uncached-badge" class="badge badge-instance-unknown">-</span>
               </div>
               <p style="font-size: var(--font-xs); color: var(--text-muted); margin: 0;">
-                Executed full table scan in PostgreSQL in <strong id="bench-uncached-ms" class="mono text-warning">125.4 ms</strong>.
+                Server: <strong id="bench-uncached-server-ms" class="mono text-warning">-</strong> | Browser RTT: <strong id="bench-uncached-ms" class="mono text-cyan">-</strong>
               </p>
             </div>
           </div>
@@ -213,14 +215,21 @@ export class CacheView {
           btnCached.disabled = true;
           const start = performance.now();
           const res = await api.getDataCached();
-          const latency = (performance.now() - start).toFixed(1);
+          const rtt = Number((performance.now() - start).toFixed(1));
+          const serverMs = res.data?.execution_ms ?? null;
+          const outcome = String(res.data?.cache || res.cacheStatus || '-').toUpperCase();
+          const badgeCls = outcome === 'HIT' ? 'badge-cache-hit' : outcome === 'MISS' ? 'badge-cache-miss' : 'badge-cache-bypass';
 
-          setText('#bench-cached-ms', `${latency} ms`);
-          setText('#bench-cached-badge', `HIT (${latency} ms)`);
-          showToast(`Cached query completed in ${latency}ms (Served by ${res.instanceId || 'backend-a'})`, 'success');
+          setText('#bench-cached-server-ms', formatDuration(serverMs));
+          setText('#bench-cached-ms', `${rtt} ms`);
+          setText('#bench-cached-badge', `${outcome} (${formatDuration(serverMs)})`);
+          document.getElementById('bench-cached-badge')?.setAttribute('class', `badge ${badgeCls}`);
+          showToast(`Cached endpoint: ${outcome} | Server ${formatDuration(serverMs)} | RTT ${rtt}ms (${fmt(res.instanceId)})`, outcome === 'HIT' ? 'success' : 'info');
 
+          this._lastCachedServerMs = serverMs;
+          this._updateSpeedupNote();
           if (this.benchChart) {
-            this.benchChart.data.datasets[0].data[0] = parseFloat(latency);
+            this.benchChart.data.datasets[0].data[0] = serverMs ?? rtt;
             this.benchChart.update('none');
           }
         } catch (err) {
@@ -237,14 +246,20 @@ export class CacheView {
           btnUncached.disabled = true;
           const start = performance.now();
           const res = await api.getDataUncached();
-          const latency = (performance.now() - start).toFixed(1);
+          const rtt = Number((performance.now() - start).toFixed(1));
+          const serverMs = res.data?.execution_ms ?? null;
+          const outcome = String(res.data?.cache || res.cacheStatus || 'BYPASS').toUpperCase();
 
-          setText('#bench-uncached-ms', `${latency} ms`);
-          setText('#bench-uncached-badge', `MISS (${latency} ms)`);
-          showToast(`Uncached query completed in ${latency}ms (Served by ${res.instanceId || 'backend-b'})`, 'warning');
+          setText('#bench-uncached-server-ms', formatDuration(serverMs));
+          setText('#bench-uncached-ms', `${rtt} ms`);
+          setText('#bench-uncached-badge', `${outcome} (${formatDuration(serverMs)})`);
+          document.getElementById('bench-uncached-badge')?.setAttribute('class', 'badge badge-cache-bypass');
+          showToast(`Uncached endpoint: ${outcome} | Server ${formatDuration(serverMs)} | RTT ${rtt}ms (${fmt(res.instanceId)})`, 'warning');
 
+          this._lastUncachedServerMs = serverMs;
+          this._updateSpeedupNote();
           if (this.benchChart) {
-            this.benchChart.data.datasets[0].data[1] = parseFloat(latency);
+            this.benchChart.data.datasets[0].data[1] = serverMs ?? rtt;
             this.benchChart.update('none');
           }
         } catch (err) {
@@ -261,38 +276,53 @@ export class CacheView {
   }
 
   _subscribeState() {
-    this.unsubscribe = state.subscribe('cache', (c) => {
-      this._updateUI(c);
+    this.unsubscribe = state.subscribe('cache', () => {
+      this.paint();
     });
+  }
+
+  paint() {
+    this._updateUI(state.get('cache'));
   }
 
   _updateUI(c) {
     if (!c) return;
 
     const app = c.appMetrics || {};
-    setText('#cache-app-ratio', `${(app.hitRatioPct || 0).toFixed(1)}%`);
-    setText('#cache-app-latency', formatDuration(app.avgResponseTimeMs || 1.8));
-    setText('#cache-app-hits', formatNumber(app.hits || 0));
-    setText('#cache-app-misses', formatNumber(app.misses || 0));
-    setText('#cache-app-bypasses', formatNumber(app.bypasses || 0));
-    setText('#cache-app-keys', `${formatNumber(app.cachedKeysCount || 0)} active`);
+    setText('#cache-app-ratio', fmt(app.hitRatioPct, { digits: 1, suffix: '%' }));
+    setText('#cache-app-latency', formatDuration(app.avgResponseTimeMs));
+    setText('#cache-app-hits', formatNumber(app.hits));
+    setText('#cache-app-misses', formatNumber(app.misses));
+    setText('#cache-app-bypasses', formatNumber(app.bypasses));
+    setText('#cache-app-keys', app.cachedKeysCount == null ? '-' : `${formatNumber(app.cachedKeysCount)} active`);
 
     const nat = c.redisNative || {};
-    setText('#redis-native-mem', nat.usedMemoryHuman || '14.2 MB');
-    setText('#redis-native-peak', nat.peakMemoryHuman || '18.5 MB');
-    setText('#redis-native-clients', nat.connectedClients || 2);
-    setText('#redis-native-ver', `Redis ${nat.version || '7.2'}`);
-    setText('#redis-native-keyspace-hits', formatNumber(nat.totalKeyspaceHits || 0));
-    setText('#redis-native-keyspace-misses', formatNumber(nat.totalKeyspaceMisses || 0));
-    setText('#redis-native-evicted', formatNumber(nat.evictedKeys || 0));
+    setText('#redis-native-mem', fmt(nat.usedMemoryHuman));
+    setText('#redis-native-peak', fmt(nat.peakMemoryHuman));
+    setText('#redis-native-clients', fmt(nat.connectedClients));
+    setText('#redis-native-ver', nat.version == null ? '-' : `Redis ${nat.version}`);
+    setText('#redis-native-keyspace-hits', formatNumber(nat.totalKeyspaceHits));
+    setText('#redis-native-keyspace-misses', formatNumber(nat.totalKeyspaceMisses));
+    setText('#redis-native-evicted', formatNumber(nat.evictedKeys));
+  }
+
+  _updateSpeedupNote() {
+    if (this._lastCachedServerMs > 0 && this._lastUncachedServerMs > 0) {
+      const ratio = (this._lastUncachedServerMs / this._lastCachedServerMs).toFixed(1);
+      setText('#bench-speedup-note', `Measured server speedup: ${ratio}x faster (${formatDuration(this._lastCachedServerMs)} vs ${formatDuration(this._lastUncachedServerMs)}).`);
+    }
   }
 
   async _refreshCache() {
+    const errSlot = document.getElementById('cache-error-slot');
+    clearError(errSlot);
     try {
       const { data } = await api.getMetrics('5m');
       if (data && data.cache) {
         state.update('cache', data.cache);
       }
-    } catch (_) {}
+    } catch (err) {
+      showError(errSlot, err.message || 'Failed to load cache metrics.', () => this._refreshCache());
+    }
   }
 }

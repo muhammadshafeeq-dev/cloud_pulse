@@ -7,7 +7,7 @@ import { state } from './state.js';
 import { ws } from './ws.js';
 import { api } from './api.js';
 import { charts } from './charts.js';
-import { showToast, setText } from './utils.js';
+import { showToast, el, fmt, getBackendCounts } from './utils.js';
 
 // View Imports
 import { OverviewView } from './views/overview.js';
@@ -35,13 +35,18 @@ class App {
     this.activeViewKey = null;
   }
 
-  init() {
+  async init() {
+    // Demo data (if requested) must be in place BEFORE the first view mounts.
+    if (state.get('isDemoMode')) {
+      await this._enableDemo();
+    }
     this._initTheme();
-    this._initRouter();
     this._initAuth();
-    this._initDemoMode();
     this._initTopBar();
-    this._connectWebSocket();
+    this._initRouter();
+    if (!state.get('isDemoMode')) {
+      this._connectWebSocket();
+    }
   }
 
   _initTheme() {
@@ -105,6 +110,7 @@ class App {
     const inputToken = document.getElementById('input-access-token');
     const badgeAuth = document.getElementById('badge-auth-status');
 
+    // The badge always mirrors state.isAuthenticated (also after a 401 clears the token).
     const updateAuthBadge = () => {
       const isAuthed = state.get('isAuthenticated');
       if (badgeAuth) {
@@ -114,150 +120,177 @@ class App {
     };
 
     updateAuthBadge();
+    state.subscribe('auth', updateAuthBadge);
+
+    let lastOpener = null;
+
+    const getFocusable = () =>
+      modal ? Array.from(modal.querySelectorAll('button, input, [href], select, textarea, [tabindex]:not([tabindex="-1"])')).filter((el) => !el.disabled) : [];
 
     const openModal = () => {
+      lastOpener = document.activeElement;
       inputToken.value = state.get('token');
       modal?.classList.add('open');
+      setTimeout(() => inputToken?.focus(), 20);
     };
 
     const closeModal = () => {
       modal?.classList.remove('open');
+      if (lastOpener && typeof lastOpener.focus === 'function') {
+        lastOpener.focus();
+        lastOpener = null;
+      }
     };
 
     if (btnOpen) btnOpen.addEventListener('click', openModal);
     if (btnClose) btnClose.addEventListener('click', closeModal);
 
+    // Escape closes modal; Tab traps focus inside modal while open
+    document.addEventListener('keydown', (e) => {
+      if (!modal || !modal.classList.contains('open')) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeModal();
+        return;
+      }
+      if (e.key === 'Tab') {
+        const focusables = getFocusable();
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    });
+
     if (form) {
       form.addEventListener('submit', (e) => {
         e.preventDefault();
         const tokenVal = inputToken.value.trim();
+        // setToken notifies ws.js, which authenticates the open socket or reconnects.
         state.setToken(tokenVal);
-        updateAuthBadge();
         closeModal();
         showToast(tokenVal ? 'Access token saved in session' : 'Access token cleared', 'info');
+        if (tokenVal) this._refetchActiveView();
       });
     }
 
-    // Listen for custom 401 events
+    // Raised once per auth cycle by api.js / ws.js
     window.addEventListener('cp-auth-required', () => {
       openModal();
     });
   }
 
-  _initDemoMode() {
-    const btnDemo = document.getElementById('btn-toggle-demo');
-    if (!btnDemo) return;
-
-    btnDemo.addEventListener('click', () => {
-      const isDemo = !state.get('isDemoMode');
-      state.set('isDemoMode', isDemo);
-
-      btnDemo.className = isDemo ? 'btn btn-primary btn-sm' : 'btn btn-outline btn-sm';
-      btnDemo.textContent = isDemo ? '🧪 Demo Mode: ON' : '🧪 Preview Demo';
-
-      if (isDemo) {
-        this._populateDemoData();
-        showToast('Demo / Preview Mode enabled: Simulating real telemetry', 'info');
-      } else {
-        showToast('Demo Mode disabled: Live Backend connection required', 'info');
-      }
-    });
+  /**
+   * Re-run the active view's mount() so it fetches again with the new token.
+   * Why: every view already loads its data in mount(); this avoids a refresh API per view.
+   */
+  _refetchActiveView() {
+    const key = this.activeViewKey;
+    if (!key || !this.views[key]) return;
+    this.views[key].unmount();
+    this.views[key].mount();
   }
 
+  /**
+   * ?demo=1 only: install canned API answers + simulated state, and show a permanent banner.
+   * Leaving demo reloads the page without the parameter, so nothing simulated survives.
+   */
+  async _enableDemo() {
+    try {
+      const mod = await import('../dev/mock-api.js');
+      mod.installDemoApi(api);
+      mod.populateDemoState(state);
+    } catch (err) {
+      console.warn('Demo files could not be loaded:', err);
+      state.set('isDemoMode', false);
+      showToast('Demo data is not available in this build.', 'warning');
+      return;
+    }
+
+    const exitDemo = () => {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('demo');
+      window.location.replace(url.toString());
+    };
+
+    const banner = el('div', {
+      class: 'callout callout-warning',
+      attrs: { id: 'demo-banner', role: 'status' },
+      style: 'position: fixed; left: 16px; bottom: 16px; z-index: 10000; display: flex; align-items: center; gap: 12px; margin: 0; box-shadow: var(--shadow-lg);'
+    },
+      el('strong', { text: 'DEMO DATA' }),
+      el('span', { text: 'Simulated values, not from a backend.' }),
+      el('button', { class: 'btn btn-outline btn-sm', text: 'Exit demo', attrs: { id: 'btn-exit-demo', type: 'button' } })
+    );
+    banner.querySelector('#btn-exit-demo').addEventListener('click', exitDemo);
+    document.body.appendChild(banner);
+  }
+
+  /**
+   * Topbar mirrors real state only: WS connection, backend counts and data-tier status.
+   * Anything not reported yet shows "-".
+   */
   _initTopBar() {
-    state.subscribe('wsConnected', (connected) => {
+    const statusLabel = (status) => {
+      if (status === 'healthy' || status === 'ok') return 'OK';
+      if (!status || status === 'unknown') return '-';
+      return String(status).toUpperCase();
+    };
+
+    const render = () => {
+      const s = state.state;
+
+      // WebSocket pill
       const dot = document.getElementById('topbar-ws-dot');
       const text = document.getElementById('topbar-ws-text');
       if (dot && text) {
-        dot.className = connected ? 'status-indicator-dot online' : 'status-indicator-dot offline';
-        text.textContent = connected ? 'WS Connected' : 'WS Reconnecting...';
+        let label;
+        if (s.isDemoMode) label = 'Demo (no live socket)';
+        else if (s.wsConnected) label = 'WS Connected';
+        else if (!s.isAuthenticated) label = 'WS Offline (token required)';
+        else label = 'WS Reconnecting...';
+        dot.className = s.wsConnected ? 'status-indicator-dot online' : 'status-indicator-dot offline';
+        text.textContent = label;
       }
-    });
+
+      // Backends pill (from reported cluster counts or the instance heartbeat map)
+      const backendsEl = document.getElementById('topbar-backends-text');
+      if (backendsEl) {
+        const counts = getBackendCounts(s);
+        if (counts) {
+          const ports = Object.values(s.instances || {})
+            .map((i) => (i && i.port != null ? `:${i.port}` : null))
+            .filter(Boolean);
+          backendsEl.textContent = `${fmt(counts.active)} / ${fmt(counts.total)} Active` + (ports.length ? ` (${ports.join(', ')})` : '');
+        } else {
+          backendsEl.textContent = '-';
+        }
+      }
+
+      // Data tier pill (PostgreSQL + Redis status as reported by the backend)
+      const dataEl = document.getElementById('topbar-data-text');
+      if (dataEl) {
+        const db = s.cluster.dbStatus;
+        const redis = s.cluster.redisStatus;
+        dataEl.textContent = `PG ${statusLabel(db)} · Redis ${statusLabel(redis)}`;
+        const bothOk = db === 'healthy' && redis === 'healthy';
+        const anyBad = [db, redis].some((v) => v && v !== 'unknown' && v !== 'healthy');
+        dataEl.className = 'mono ' + (anyBad ? 'text-danger' : bothOk ? 'text-success' : 'text-muted');
+      }
+    };
+
+    state.subscribe('*', render);
+    render();
   }
 
   _connectWebSocket() {
     ws.connect();
-  }
-
-  _populateDemoData() {
-    state.update('cluster', {
-      totalRequests: 28185,
-      successRequests: 28160,
-      failedRequests: 25,
-      rps: 166.6,
-      avgLatencyMs: 18.6,
-      minLatencyMs: 1.2,
-      maxLatencyMs: 142.0,
-      p95LatencyMs: 28.5,
-      dbLatencyMs: 1.4,
-      redisLatencyMs: 0.8
-    });
-
-    state.set('instances', {
-      'backend-a': {
-        id: 'backend-a',
-        hostname: 'cloudpulse-app-a',
-        container_id: 'c8f12a149',
-        port: 8001,
-        status: 'healthy',
-        uptime_s: 7200,
-        requests_count: 14205,
-        avg_latency_ms: 18.2,
-        rps: 84.5,
-        cpu_percent: 24.1,
-        last_heartbeat: new Date().toISOString()
-      },
-      'backend-b': {
-        id: 'backend-b',
-        hostname: 'cloudpulse-app-b',
-        container_id: 'e499d07b2',
-        port: 8002,
-        status: 'healthy',
-        uptime_s: 7200,
-        requests_count: 13980,
-        avg_latency_ms: 19.1,
-        rps: 82.1,
-        cpu_percent: 26.4,
-        last_heartbeat: new Date().toISOString()
-      }
-    });
-
-    state.update('cache', {
-      appMetrics: {
-        hits: 18450,
-        misses: 450,
-        bypasses: 9285,
-        hitRatioPct: 97.6,
-        avgResponseTimeMs: 1.8,
-        cachedKeysCount: 14
-      }
-    });
-
-    state.update('database', {
-      appMetrics: {
-        totalQueries: 9735,
-        successCount: 9735,
-        failureCount: 0,
-        avgDurationMs: 1.9,
-        slowQueriesCount: 2,
-        operations: { select: 9285, insert: 350, update: 80, delete: 20 }
-      }
-    });
-
-    // Populate recent request samples
-    const mockSamples = [
-      { request_id: 'd9a1f28b', timestamp: Date.now() - 500, instance_id: 'backend-a', method: 'GET', path: '/api/data/cached', status: 200, duration_ms: 1.8, cache_status: 'HIT', db_status: 'N/A' },
-      { request_id: 'b7c3e41a', timestamp: Date.now() - 1200, instance_id: 'backend-b', method: 'GET', path: '/api/data', status: 200, duration_ms: 19.4, cache_status: 'BYPASS', db_status: 'OK' },
-      { request_id: 'f21a8d0c', timestamp: Date.now() - 2100, instance_id: 'backend-a', method: 'GET', path: '/api/data/uncached', status: 200, duration_ms: 124.5, cache_status: 'MISS', db_status: 'SLOW' },
-      { request_id: 'a05f3b79', timestamp: Date.now() - 3400, instance_id: 'backend-b', method: 'POST', path: '/api/test-records', status: 201, duration_ms: 8.2, cache_status: 'BYPASS', db_status: 'OK' },
-      { request_id: '3c8e9b14', timestamp: Date.now() - 4200, instance_id: 'backend-a', method: 'GET', path: '/api/health', status: 200, duration_ms: 0.6, cache_status: 'BYPASS', db_status: 'N/A' }
-    ];
-
-    state.update('requests', {
-      items: mockSamples,
-      totalSampled: 5,
-      totalGlobal: 28185
-    });
   }
 }
 

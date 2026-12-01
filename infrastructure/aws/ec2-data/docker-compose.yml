@@ -1,0 +1,43 @@
+# EC2-3 ("data"): Private PostgreSQL + Redis (EBS-backed Postgres data)
+# Status: NOT VERIFIED ON AWS
+# Inbound 5432 and 6379 are restricted by Data SG to App SG (EC2-2) only.
+# Run from the repository root on EC2-3:
+#   docker compose -f infrastructure/aws/ec2-data/docker-compose.yml --env-file infrastructure/aws/ec2-data/.env up -d
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: cloudpulse-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - /opt/cloudpulse/pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.2-alpine
+    container_name: cloudpulse-redis
+    ports:
+      - "6379:6379"
+    command:
+      - redis-server
+      - /usr/local/etc/redis/redis.conf
+      - --requirepass
+      - ${REDIS_PASSWORD}
+    volumes:
+      - ../../../infrastructure/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=${REDIS_PASSWORD} redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped

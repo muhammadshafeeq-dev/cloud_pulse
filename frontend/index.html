@@ -17,38 +17,33 @@
 <body>
   <!-- Topbar Header -->
   <header class="topbar">
-    <div class="brand" onclick="window.location.hash='#overview'">
+    <a href="#overview" class="brand">
       <div class="brand-icon">CP</div>
       <div style="display: flex; flex-direction: column;">
         <span class="brand-name">CloudPulse</span>
         <span style="font-size: 10px; color: var(--text-muted); margin-top: -3px;">Cloud Architecture & Load Testing</span>
       </div>
       <span class="brand-badge">FYP-I</span>
-    </div>
+    </a>
 
     <!-- Cluster Status Center -->
     <div class="topbar-status">
       <div class="status-pill">
-        <span id="topbar-ws-dot" class="status-indicator-dot online"></span>
-        <span id="topbar-ws-text" class="mono">WS Connected</span>
+        <span id="topbar-ws-dot" class="status-indicator-dot offline"></span>
+        <span id="topbar-ws-text" class="mono">-</span>
       </div>
       <div class="status-pill">
         <span class="text-secondary">Backends:</span>
-        <span id="topbar-backends-text" class="mono text-cyan">2 Active (:8001, :8002)</span>
+        <span id="topbar-backends-text" class="mono text-cyan">-</span>
       </div>
       <div class="status-pill">
         <span class="text-secondary">Data Tier:</span>
-        <span class="mono text-success">PG + Redis OK</span>
+        <span id="topbar-data-text" class="mono text-muted">-</span>
       </div>
     </div>
 
     <!-- Action Buttons -->
     <div class="topbar-actions">
-      <!-- Demo Mode Toggle for Immediate UI Testing -->
-      <button id="btn-toggle-demo" class="btn btn-outline btn-sm" title="Toggle standalone simulation mode to preview all UI metrics">
-        <span>🧪 Preview Demo</span>
-      </button>
-
       <!-- Access Token Button -->
       <button id="btn-open-token-modal" class="btn btn-secondary btn-sm">
         <span>🔑 Token:</span>
@@ -87,11 +82,11 @@
   </main>
 
   <!-- Access Token Prompt Modal (Section 4.7) -->
-  <div id="modal-token" class="modal-overlay">
+  <div id="modal-token" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="modal-token-title">
     <div class="modal">
       <div class="modal-header">
-        <h2 class="modal-title">🔐 CloudPulse Access Token</h2>
-        <button id="btn-close-token-modal" class="btn btn-outline btn-sm">✕</button>
+        <h2 id="modal-token-title" class="modal-title">🔐 CloudPulse Access Token</h2>
+        <button id="btn-close-token-modal" type="button" class="btn btn-outline btn-sm" aria-label="Close token modal">✕</button>
       </div>
       <form id="form-token">
         <div class="modal-body">

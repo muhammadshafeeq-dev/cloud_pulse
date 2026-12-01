@@ -1,0 +1,31 @@
+# EC2-1 ("web-tools"): Static Nginx Frontend + Locust Load Generator
+# Status: NOT VERIFIED ON AWS
+# Run from the repository root on EC2-1:
+#   docker compose -f infrastructure/aws/ec2-web/docker-compose.yml --env-file infrastructure/aws/ec2-web/.env up -d --build
+
+services:
+  frontend:
+    build:
+      context: ../../../frontend
+      dockerfile: Dockerfile
+      args:
+        NGINX_VARIANT: static
+    container_name: cloudpulse-web
+    ports:
+      - "80:80"
+    environment:
+      VPC_CIDR: ${VPC_CIDR:-10.0.0.0/16}
+    restart: unless-stopped
+
+  locust:
+    build:
+      context: ../../../locust
+      dockerfile: Dockerfile
+    container_name: cloudpulse-locust
+    ports:
+      - "8089:8089"
+    environment:
+      LOAD_TEST_TARGET_HOST: ${LOAD_TEST_TARGET_HOST}
+      CLOUDPULSE_ACCESS_TOKEN: ${CLOUDPULSE_ACCESS_TOKEN}
+      LOCUST_PORT: "8089"
+    restart: unless-stopped

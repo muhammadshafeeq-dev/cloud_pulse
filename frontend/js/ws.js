@@ -1,11 +1,18 @@
 /**
  * CloudPulse Native WebSocket Client
  * Pure Vanilla JavaScript ES Module (Forbidden: Socket.IO)
- * Resilient Connection with Exponential Backoff & REST Polling Fallback
+ * Resilient Connection with Jittered Exponential Backoff & REST Polling Fallback
+ *
+ * Auth rules (Section 4.7): the token is sent in the first message, never in the URL.
+ * No token / auth required => no connection attempts, no retries, no polling.
  */
 
 import { state } from './state.js';
-import { api } from './api.js';
+import { api, requireAuth } from './api.js';
+import { normalizeWsMessage } from './normalize.js';
+
+// Close code the server uses for "bad or missing token". Retrying cannot fix it.
+const WS_CLOSE_UNAUTHORIZED = 4401;
 
 class WebSocketManager {
   constructor() {
@@ -16,14 +23,31 @@ class WebSocketManager {
     this.reconnectTimer = null;
     this.pingTimer = null;
     this.pollingFallbackTimer = null;
+    this.pollInFlight = false;
     this.isExplicitlyClosed = false;
+    this.enabled = false;        // becomes true once the app calls connect()
+    this.lastAuthToken = null;   // token already sent on the current socket
+
+    // React to a token being saved or cleared.
+    state.subscribe('auth', () => this._onAuthChange());
+  }
+
+  /** We may only talk to the server when we hold a token and it has not been rejected. */
+  _canRun() {
+    return Boolean(state.get('token')) && !state.get('authRequired');
   }
 
   /**
    * Connect to WebSocket server /ws/metrics
    */
   connect() {
+    this.enabled = true;
     this.isExplicitlyClosed = false;
+
+    if (!this._canRun()) {
+      state.set('wsConnected', false);
+      return;
+    }
     if (this.socket && (this.socket.readyState === WebSocket.OPEN || this.socket.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -33,21 +57,25 @@ class WebSocketManager {
     const wsUrl = `${protocol}//${host}/ws/metrics`;
 
     try {
-      this.socket = new WebSocket(wsUrl);
+      const socket = new WebSocket(wsUrl);
+      this.socket = socket;
+      this.lastAuthToken = null;
 
-      this.socket.onopen = () => {
+      socket.onopen = () => {
         this._onOpen();
       };
 
-      this.socket.onmessage = (event) => {
+      socket.onmessage = (event) => {
         this._onMessage(event);
       };
 
-      this.socket.onerror = (err) => {
+      socket.onerror = (err) => {
         this._onError(err);
       };
 
-      this.socket.onclose = (event) => {
+      socket.onclose = (event) => {
+        // Ignore events from a socket we already replaced or tore down.
+        if (this.socket !== socket) return;
         this._onClose(event);
       };
 
@@ -61,18 +89,61 @@ class WebSocketManager {
    * Close connection explicitly
    */
   disconnect() {
+    this.enabled = false;
+    this._teardown();
+  }
+
+  /** Stop everything: timers, polling, socket. Keeps `enabled` so a new token can reconnect. */
+  _teardown() {
     this.isExplicitlyClosed = true;
     this._stopPingTimer();
     this._stopPollingFallback();
+    this._clearReconnectTimer();
+    this.lastAuthToken = null;
+    if (this.socket) {
+      const old = this.socket;
+      this.socket = null; // detach first so its onclose is ignored
+      try { old.close(); } catch (_) {}
+    }
+    state.set('wsConnected', false);
+  }
+
+  _clearReconnectTimer() {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.socket) {
-      this.socket.close();
-      this.socket = null;
+  }
+
+  /**
+   * Token saved or cleared.
+   * - cleared: stop all retries and polling.
+   * - saved + socket open: authenticate the existing socket (one auth message).
+   * - saved + connecting: onopen will send it, so do nothing here.
+   * - saved + no socket: reconnect now.
+   */
+  _onAuthChange() {
+    if (!this.enabled) return;
+    const token = state.get('token');
+
+    if (!token) {
+      this._teardown();
+      return;
     }
-    state.set('wsConnected', false);
+
+    const socket = this.socket;
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      if (token !== this.lastAuthToken) {
+        this.send({ type: 'auth', token });
+        this.lastAuthToken = token;
+      }
+      return;
+    }
+    if (socket && socket.readyState === WebSocket.CONNECTING) return;
+
+    this.reconnectAttempts = 0;
+    this._clearReconnectTimer();
+    this.connect();
   }
 
   _onOpen() {
@@ -84,6 +155,7 @@ class WebSocketManager {
     const token = state.get('token');
     if (token) {
       this.send({ type: 'auth', token });
+      this.lastAuthToken = token;
     }
 
     // Start client ping heartbeat
@@ -92,18 +164,20 @@ class WebSocketManager {
 
   _onMessage(event) {
     try {
-      const msg = JSON.parse(event.data);
-      if (!msg || !msg.type) return;
+      // Raw frame -> normalized message. Nothing below reads the raw payload.
+      const msg = normalizeWsMessage(JSON.parse(event.data));
+      if (!msg) return;
 
       switch (msg.type) {
+        case 'auth_ok':
         case 'pong':
-          // Keep-alive received
+          // Handshake accepted / keep-alive received
           break;
 
         case 'metrics':
-          // 1-second cluster aggregated metrics update
+          // 1-second cluster aggregated metrics update (blocks the server did not send are null)
           if (msg.cluster) {
-            state.update('cluster', msg.cluster);
+            state.update('cluster', { ...msg.cluster, lastUpdatedAt: msg.ts });
           }
           if (msg.database) {
             state.update('database', msg.database);
@@ -115,30 +189,31 @@ class WebSocketManager {
 
         case 'instances':
           // Heartbeat map from all backends
-          if (msg.instances) {
-            state.set('instances', msg.instances);
-          }
+          state.set('instances', msg.instances);
           break;
 
-        case 'requests_sample':
+        case 'requests_sample': {
           // Sampled request events batch
-          if (Array.isArray(msg.items)) {
-            const current = state.get('requests');
-            if (!current.isPaused) {
-              const combined = [...msg.items, ...current.items].slice(0, 100);
-              state.update('requests', {
-                items: combined,
-                totalSampled: (current.totalSampled || 0) + msg.items.length,
-                totalGlobal: msg.total_global || (current.totalGlobal + msg.items.length)
-              });
-            }
+          const current = state.get('requests');
+          if (!current.isPaused) {
+            const combined = [...msg.items, ...current.items].slice(0, 100);
+            state.update('requests', {
+              items: combined,
+              shown: msg.shown ?? combined.length,
+              totalSampled: (current.totalSampled ?? 0) + msg.items.length,
+              // Only trust a server total; otherwise stay unknown instead of guessing.
+              totalGlobal: msg.totalGlobal ?? current.totalGlobal
+            });
           }
           break;
+        }
 
-        case 'loadtest_update':
-          // Live status update for running Locust test
-          state.update('loadtest', { currentRun: msg.run });
+        case 'loadtest_update': {
+          const run = msg.run;
+          const active = run && ['starting', 'running', 'stopping'].includes(run.status);
+          state.update('loadtest', { currentRun: active ? run : null });
           break;
+        }
 
         default:
           break;
@@ -156,10 +231,22 @@ class WebSocketManager {
   _onClose(event) {
     state.set('wsConnected', false);
     this._stopPingTimer();
+    this.socket = null;
+    this.lastAuthToken = null;
 
-    if (!this.isExplicitlyClosed) {
+    // 4401 = token rejected. Retrying with the same token can never succeed.
+    if (event && event.code === WS_CLOSE_UNAUTHORIZED) {
+      this._stopPollingFallback();
+      this._clearReconnectTimer();
+      requireAuth('WebSocket rejected the access token. Please enter a valid token.');
+      return;
+    }
+
+    if (!this.isExplicitlyClosed && this._canRun()) {
       this._scheduleReconnect();
       this._startPollingFallback();
+    } else {
+      this._stopPollingFallback();
     }
   }
 
@@ -167,7 +254,7 @@ class WebSocketManager {
     this._stopPingTimer();
     this.pingTimer = setInterval(() => {
       if (this.socket && this.socket.readyState === WebSocket.OPEN) {
-        this.send({ type: 'ping', timestamp: Date.now() });
+        this.send({ type: 'ping', ts: new Date().toISOString() });
       }
     }, 15000);
   }
@@ -179,13 +266,18 @@ class WebSocketManager {
     }
   }
 
+  /**
+   * Exponential backoff with "equal jitter": half fixed, half random.
+   * Why: after a server restart every browser would otherwise retry at the same instant.
+   */
   _scheduleReconnect() {
-    if (this.reconnectTimer || this.isExplicitlyClosed) return;
+    if (this.reconnectTimer || this.isExplicitlyClosed || !this._canRun()) return;
 
-    const delay = Math.min(
-      this.baseReconnectDelayMs * Math.pow(2, this.reconnectAttempts),
+    const cap = Math.min(
+      this.baseReconnectDelayMs * Math.pow(2, Math.min(this.reconnectAttempts, 10)),
       this.maxReconnectDelayMs
     );
+    const delay = Math.round(cap / 2 + Math.random() * (cap / 2));
     this.reconnectAttempts++;
 
     this.reconnectTimer = setTimeout(() => {
@@ -195,11 +287,17 @@ class WebSocketManager {
   }
 
   /**
-   * REST Polling Fallback when WebSocket is down
+   * REST Polling Fallback when WebSocket is down (only while authenticated)
    */
   _startPollingFallback() {
-    if (this.pollingFallbackTimer) return;
+    if (this.pollingFallbackTimer || !this._canRun()) return;
     this.pollingFallbackTimer = setInterval(async () => {
+      if (!this._canRun()) {
+        this._stopPollingFallback();
+        return;
+      }
+      if (this.pollInFlight) return; // never stack requests on a slow backend
+      this.pollInFlight = true;
       try {
         const { data } = await api.getMetrics('5m');
         if (data && data.cluster) {
@@ -208,7 +306,11 @@ class WebSocketManager {
         if (data && data.instances) {
           state.set('instances', data.instances);
         }
-      } catch (_) {}
+      } catch (_) {
+        // Errors (including 401) are handled centrally in api.js.
+      } finally {
+        this.pollInFlight = false;
+      }
     }, 2500);
   }
 

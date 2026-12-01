@@ -42,4 +42,4 @@ HEALTHCHECK --interval=15s --timeout=3s --retries=3 \
 
 EXPOSE 8001 8002
 
-CMD ["sh", "-c", "uvicorn backend.app.main:app --host 0.0.0.0 --port ${PORT}"]
+CMD ["sh", "-c", "uvicorn backend.app.main:app --host 0.0.0.0 --port ${PORT} --ws-ping-interval 20"]

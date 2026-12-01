@@ -1,0 +1,83 @@
+# CloudPulse gateway variant (NGINX_VARIANT=gateway, the default).
+# Serves the dashboard files and proxies /api/ and /ws/ to two backends.
+#
+# Rendered by the nginx image's envsubst step into /etc/nginx/conf.d/gateway.conf.
+# Substituted: ${BACKEND_A} and ${BACKEND_B} (host:port, e.g. backend-a:8001) and ${VPC_CIDR}.
+# nginx's own $variables are left alone.
+
+# Use the client's X-Forwarded-Proto (set by an ALB) when present, else our own scheme.
+# Note: a client that connects directly (not via an ALB) could send this header itself;
+# on AWS the ALB overwrites it, so the backend sees the real value.
+map $http_x_forwarded_proto $forwarded_proto {
+    default $http_x_forwarded_proto;
+    ""      $scheme;
+}
+
+# PASSIVE health checking only. Open-source nginx cannot probe /api/health on its own.
+# A backend is skipped for fail_timeout after max_fails failed attempts, and an attempt only
+# counts as failed when a real proxied request hits a connect error, timeout, 502 or 503.
+# So locally, a backend whose /api/health returns 503 (the health-toggle demo) is NOT
+# reliably taken out of rotation: its other endpoints still answer 200, and only requests
+# that actually receive 502/503 are retried on the other server.
+# Real, active failover on /api/health is done by the AWS ALB target-group health check.
+upstream backend_cluster {
+    server ${BACKEND_A} max_fails=2 fail_timeout=10s;
+    server ${BACKEND_B} max_fails=2 fail_timeout=10s;
+    keepalive 32;
+}
+
+server {
+    listen 80;
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # Behind an ALB the TCP peer is the load balancer. Trust X-Forwarded-For only from the
+    # VPC range so logs and X-Real-IP show the real client and cannot be spoofed.
+    set_real_ip_from ${VPC_CIDR};
+    real_ip_header X-Forwarded-For;
+    real_ip_recursive on;
+
+    # Server-level headers; /api/ and /ws/ set no add_header of their own, so they inherit these.
+    include /etc/nginx/snippets/security-headers.conf;
+
+    # Retry the other backend on a connection error, timeout, 502 or 503 from one of them.
+    # nginx never retries POST/PUT/DELETE by default, which protects writes from running twice.
+    proxy_next_upstream error timeout http_502 http_503;
+
+    # REST API -> backend cluster. X-Instance-ID and X-Cache-Status from the backend pass
+    # through on their own; no proxy_pass_header is needed.
+    location /api/ {
+        proxy_pass http://backend_cluster;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 60s;
+        proxy_send_timeout 60s;
+    }
+
+    # WebSocket live metrics. Upgrade headers are required for the handshake; the long read
+    # timeout keeps an idle but healthy socket open (the app pings every 15 s).
+    location /ws/ {
+        proxy_pass http://backend_cluster;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    include /etc/nginx/snippets/static-files.conf;
+}

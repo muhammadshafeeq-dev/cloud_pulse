@@ -166,10 +166,10 @@ class ChartManager {
     const chart = new window.Chart(ctx, {
       type: 'doughnut',
       data: {
-        labels: ['Backend-A', 'Backend-B'],
+        labels: [],
         datasets: [{
-          data: [50, 50],
-          backgroundColor: [c.blue, c.purple],
+          data: [],
+          backgroundColor: [],
           borderColor: 'transparent',
           borderWidth: 2
         }]
@@ -192,6 +192,18 @@ class ChartManager {
   }
 
   /**
+   * Update Load Distribution Doughnut Chart dynamically from state.instances entries.
+   */
+  updateInstanceDistributionChart(canvasId, entries) {
+    const chart = this.charts.get(canvasId);
+    if (!chart) return;
+    chart.data.labels = entries.map((e) => e.label);
+    chart.data.datasets[0].data = entries.map((e) => e.count);
+    chart.data.datasets[0].backgroundColor = entries.map((e) => e.color);
+    chart.update('none');
+  }
+
+  /**
    * Create Bar Chart for Cached vs Uncached Response Time Benchmark
    */
   createBenchmarkBarChart(canvasId) {
@@ -211,7 +223,7 @@ class ChartManager {
         labels: ['Cached Query (Redis)', 'Uncached Query (PostgreSQL)'],
         datasets: [{
           label: 'Latency (ms)',
-          data: [2.1, 125.4],
+          data: [null, null], // filled only by real benchmark runs
           backgroundColor: [c.emerald, c.amber],
           borderRadius: 6
         }]
@@ -243,6 +255,22 @@ class ChartManager {
 
     this.charts.set(canvasId, chart);
     return chart;
+  }
+
+  /**
+   * Replace a chart's entire series with server-returned points (bounded to maxPoints).
+   */
+  setSeriesData(canvasId, labels, seriesArrays) {
+    const chart = this.charts.get(canvasId);
+    if (!chart) return;
+    const sliceStart = Math.max(0, labels.length - this.maxPoints);
+    chart.data.labels = labels.slice(sliceStart);
+    seriesArrays.forEach((arr, idx) => {
+      if (chart.data.datasets[idx]) {
+        chart.data.datasets[idx].data = arr.slice(sliceStart);
+      }
+    });
+    chart.update('none');
   }
 
   /**

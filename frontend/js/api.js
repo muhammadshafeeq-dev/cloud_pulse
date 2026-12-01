@@ -4,7 +4,52 @@
  */
 
 import { state } from './state.js';
-import { showToast } from './utils.js';
+import { showToast, formatApiError } from './utils.js';
+import {
+  normalizeHealth, normalizeHealthReady, normalizeInstanceInfo, normalizeInstancesResponse,
+  normalizeDatabaseHealth, normalizeCacheHealth, normalizeMetrics, normalizeMetricsRequests,
+  normalizeMetricsInstances, normalizeMetricsDatabase, normalizeMetricsCache, normalizeData,
+  normalizeRecord, normalizeRecordList, normalizeCacheClear, normalizeMetricsReset,
+  normalizeLoadTestStart, normalizeLoadTestStop, normalizeLoadTestStatus, normalizeLoadTestResults,
+  normalizeLoadTestConfig, normalizeHealthToggle, normalizeCloudWatch
+} from './normalize.js';
+
+/**
+ * Endpoints the backend serves without a token (Section 4.7). Everything else
+ * needs a token, so once auth is required we stop calling it (no request storm).
+ */
+const PUBLIC_GET_PATHS = new Set([
+  '/api/health',
+  '/api/instance-info',
+  '/api/data',
+  '/api/data/cached',
+  '/api/data/uncached'
+]);
+
+function isPublicEndpoint(endpoint, method = 'GET') {
+  if (String(method).toUpperCase() !== 'GET') return false;
+  return PUBLIC_GET_PATHS.has(String(endpoint).split('?')[0]);
+}
+
+/** Thrown when a call is refused (or skipped) because the user must authenticate. */
+export class AuthError extends Error {
+  constructor(message = 'Authentication required') {
+    super(message);
+    this.name = 'AuthError';
+  }
+}
+
+/**
+ * Ask the user for a token - exactly once per auth cycle.
+ * Why: many views fire requests in parallel; without this guard every 401 would
+ * stack another toast and re-open the modal.
+ */
+export function requireAuth(message = 'Authentication required or token expired. Please enter access token.') {
+  state.setToken('');
+  if (!state.markAuthRequired()) return;
+  showToast(message, 'warning');
+  window.dispatchEvent(new CustomEvent('cp-auth-required'));
+}
 
 class ApiClient {
   constructor() {
@@ -15,6 +60,13 @@ class ApiClient {
    * Unified request handler with Bearer token authentication & header extraction
    */
   async request(endpoint, options = {}) {
+    const method = options.method || 'GET';
+
+    // Auth already required: do not hit the network for protected endpoints.
+    if (state.get('authRequired') && !isPublicEndpoint(endpoint, method)) {
+      throw new AuthError();
+    }
+
     const url = `${this.baseUrl}${endpoint}`;
     const headers = {
       'Content-Type': 'application/json',
@@ -27,192 +79,208 @@ class ApiClient {
       headers['Authorization'] = `Bearer ${token}`;
     }
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
+    let response;
     try {
-      const response = await fetch(url, {
+      response = await fetch(url, {
         ...options,
-        headers
+        headers,
+        signal: controller.signal
       });
-
-      // Capture real instance identity from X-Instance-ID header
-      const instanceId = response.headers.get('X-Instance-ID') || null;
-      const cacheStatus = response.headers.get('X-Cache-Status') || null;
-
-      if (response.status === 401) {
-        state.setToken('');
-        showToast('Authentication required or token expired. Please enter access token.', 'warning');
-        window.dispatchEvent(new CustomEvent('cp-auth-required'));
-        throw new Error('Unauthorized');
-      }
-
-      if (!response.ok) {
-        let errorMsg = `HTTP Error ${response.status}: ${response.statusText}`;
-        try {
-          const errData = await response.json();
-          if (errData && errData.detail) errorMsg = errData.detail;
-        } catch (_) {}
-        throw new Error(errorMsg);
-      }
-
-      // Handle 204 No Content
-      if (response.status === 204) {
-        return { data: null, instanceId, cacheStatus };
-      }
-
-      const data = await response.json();
-      return { data, instanceId, cacheStatus, status: response.status };
-
     } catch (err) {
-      // If live backend is not yet reachable and Demo mode is enabled, supply realistic mock response
-      if (state.get('isDemoMode') && (err.name === 'TypeError' || err.message === 'Failed to fetch')) {
-        return this._getMockResponse(endpoint, options);
+      if (err && err.name === 'AbortError') {
+        throw new Error('Request timed out after 10s (backend unreachable)');
       }
       throw err;
+    } finally {
+      clearTimeout(timeoutId);
     }
+
+    // Capture real instance identity from X-Instance-ID header
+    const instanceId = response.headers.get('X-Instance-ID') || null;
+    const cacheStatus = response.headers.get('X-Cache-Status') || null;
+
+    if (response.status === 401) {
+      // Ignore a stale 401: the user saved a newer token while this request was in flight.
+      if (state.get('token') === token) {
+        requireAuth();
+      }
+      throw new AuthError('Unauthorized');
+    }
+
+    if (!response.ok) {
+      let errorMsg = `HTTP Error ${response.status}: ${response.statusText}`;
+      let detail;
+      try {
+        const errData = await response.json();
+        if (errData && errData.detail !== undefined) {
+          detail = errData.detail;
+          errorMsg = formatApiError(errData.detail, errorMsg);
+        }
+      } catch (_) {}
+      const err = new Error(errorMsg);
+      err.status = response.status;
+      err.detail = detail;
+      throw err;
+    }
+
+    // Handle 204 No Content
+    if (response.status === 204) {
+      return { data: null, instanceId, cacheStatus };
+    }
+
+    const data = await response.json();
+    return { data, instanceId, cacheStatus, status: response.status };
+  }
+
+  /**
+   * Run a request, then pass `data` through its normalizer (docs/api-contract.md).
+   * Why here: views must never see a raw payload, and this is the one place every REST call passes.
+   */
+  async _get(endpoint, normalizer, options) {
+    const res = await this.request(endpoint, options);
+    return { ...res, data: normalizer(res.data) };
   }
 
   // API Endpoints Specification (Section 5)
   async getHealth() {
-    return this.request('/api/health');
+    return this._get('/api/health', normalizeHealth);
   }
 
   async getHealthReady() {
-    return this.request('/api/health/ready');
+    return this._get('/api/health/ready', normalizeHealthReady);
   }
 
   async getInstanceInfo() {
-    return this.request('/api/instance-info');
+    return this._get('/api/instance-info', normalizeInstanceInfo);
   }
 
   async getInstances() {
-    return this.request('/api/instances');
+    return this._get('/api/instances', normalizeInstancesResponse);
+  }
+
+  async getDatabaseHealth() {
+    return this._get('/api/database/health', normalizeDatabaseHealth);
+  }
+
+  async getCacheHealth() {
+    return this._get('/api/cache/health', normalizeCacheHealth);
   }
 
   async getMetrics(range = '15m') {
-    return this.request(`/api/metrics?range=${encodeURIComponent(range)}`);
+    return this._get(`/api/metrics?range=${encodeURIComponent(range)}`, normalizeMetrics);
+  }
+
+  async getMetricsRequests(range = '15m') {
+    return this._get(`/api/metrics/requests?range=${encodeURIComponent(range)}`, normalizeMetricsRequests);
+  }
+
+  async getMetricsInstances(range = '15m') {
+    return this._get(`/api/metrics/instances?range=${encodeURIComponent(range)}`, normalizeMetricsInstances);
+  }
+
+  async getMetricsDatabase(range = '15m') {
+    return this._get(`/api/metrics/database?range=${encodeURIComponent(range)}`, normalizeMetricsDatabase);
+  }
+
+  async getMetricsCache(range = '15m') {
+    return this._get(`/api/metrics/cache?range=${encodeURIComponent(range)}`, normalizeMetricsCache);
   }
 
   async getData(cache = true) {
-    return this.request(`/api/data?cache=${Boolean(cache)}`);
+    return this._get(`/api/data?cache=${Boolean(cache)}`, normalizeData);
   }
 
   async getDataCached() {
-    return this.request('/api/data/cached');
+    return this._get('/api/data/cached', normalizeData);
   }
 
   async getDataUncached() {
-    return this.request('/api/data/uncached');
+    return this._get('/api/data/uncached', normalizeData);
   }
 
   async getRecords(page = 1, limit = 10, cache = false) {
-    return this.request(`/api/test-records?page=${page}&limit=${limit}&cache=${cache}`);
+    return this._get(`/api/test-records?page=${page}&limit=${limit}&cache=${cache}`, normalizeRecordList);
   }
 
   async createRecord(payload) {
-    return this.request('/api/test-records', {
+    return this._get('/api/test-records', normalizeRecord, {
       method: 'POST',
       body: JSON.stringify(payload)
     });
   }
 
   async updateRecord(id, payload) {
-    return this.request(`/api/test-records/${id}`, {
+    return this._get(`/api/test-records/${id}`, normalizeRecord, {
       method: 'PUT',
       body: JSON.stringify(payload)
     });
   }
 
   async deleteRecord(id) {
+    // 204 No Content: there is no payload to normalize.
     return this.request(`/api/test-records/${id}`, {
       method: 'DELETE'
     });
   }
 
   async clearCache() {
-    return this.request('/api/cache/clear', {
+    return this._get('/api/cache/clear', normalizeCacheClear, {
       method: 'POST'
     });
   }
 
   async resetMetrics() {
-    return this.request('/api/metrics/reset', {
+    return this._get('/api/metrics/reset', normalizeMetricsReset, {
       method: 'POST'
     });
   }
 
   async startLoadTest(payload) {
-    return this.request('/api/load-tests/start', {
+    return this._get('/api/load-tests/start', normalizeLoadTestStart, {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  }
+
+  async compareLoadTest(payload) {
+    return this._get('/api/load-tests/compare', normalizeLoadTestStart, {
       method: 'POST',
       body: JSON.stringify(payload)
     });
   }
 
   async stopLoadTest() {
-    return this.request('/api/load-tests/stop', {
+    return this._get('/api/load-tests/stop', normalizeLoadTestStop, {
       method: 'POST'
     });
   }
 
   async getLoadTestStatus() {
-    return this.request('/api/load-tests/status');
+    return this._get('/api/load-tests/status', normalizeLoadTestStatus);
   }
 
-  async getLoadTestResults(limit = 10) {
-    return this.request(`/api/load-tests/results?limit=${limit}`);
+  async getLoadTestResults(limit = 10, page = 1) {
+    return this._get(`/api/load-tests/results?page=${page}&limit=${limit}`, normalizeLoadTestResults);
   }
 
-  async toggleHealthFailure(durationSeconds = 120) {
-    return this.request('/api/admin/health-toggle', {
+  async getLoadTestConfig() {
+    return this._get('/api/load-tests/config', normalizeLoadTestConfig);
+  }
+
+  async toggleHealthFailure(targetOrDuration = null, durationS = 120) {
+    const body = typeof targetOrDuration === 'string'
+      ? { target: targetOrDuration, duration_s: durationS }
+      : { duration_s: typeof targetOrDuration === 'number' ? targetOrDuration : durationS };
+    return this._get('/api/admin/health-toggle', normalizeHealthToggle, {
       method: 'POST',
-      body: JSON.stringify({ duration_seconds: durationSeconds })
+      body: JSON.stringify(body)
     });
   }
 
   async getCloudWatchSummary() {
-    return this.request('/api/cloudwatch/summary');
-  }
-
-  /**
-   * Educational Standalone Preview Mocks (Used when user toggles Demo Mode)
-   */
-  _getMockResponse(endpoint, options = {}) {
-    if (endpoint.includes('/api/health')) {
-      return { data: { status: 'healthy', timestamp: new Date().toISOString() }, instanceId: 'backend-a', cacheStatus: 'bypass' };
-    }
-    if (endpoint.includes('/api/instances')) {
-      return {
-        data: {
-          instances: [
-            { id: 'backend-a', hostname: 'cloudpulse-app-a', container_id: 'c8f12a149', port: 8001, status: 'healthy', uptime_s: 3640, requests_count: 14205, avg_latency_ms: 18.2, rps: 84.5, cpu_percent: 24.1, last_heartbeat: new Date().toISOString() },
-            { id: 'backend-b', hostname: 'cloudpulse-app-b', container_id: 'e499d07b2', port: 8002, status: 'healthy', uptime_s: 3640, requests_count: 13980, avg_latency_ms: 19.1, rps: 82.1, cpu_percent: 26.4, last_heartbeat: new Date().toISOString() }
-          ]
-        },
-        instanceId: 'backend-a',
-        cacheStatus: 'bypass'
-      };
-    }
-    if (endpoint.includes('/api/data/cached')) {
-      return { data: { message: 'Loaded 50,000 aggregated records', count: 50000, execution_ms: 1.8, cached: true }, instanceId: 'backend-a', cacheStatus: 'hit' };
-    }
-    if (endpoint.includes('/api/data/uncached')) {
-      return { data: { message: 'Loaded 50,000 aggregated records from PostgreSQL', count: 50000, execution_ms: 124.5, cached: false }, instanceId: 'backend-b', cacheStatus: 'miss' };
-    }
-    if (endpoint.includes('/api/test-records')) {
-      return {
-        data: {
-          items: [
-            { id: 1, name: 'Cloud Cluster Alpha', description: 'Primary distributed node set', value: 94.2, category: 'Compute', source: 'seed', created_at: new Date().toISOString() },
-            { id: 2, name: 'Cache Layer Bravo', description: 'Redis volatile-lru hot cache', value: 12.5, category: 'Cache', source: 'seed', created_at: new Date().toISOString() },
-            { id: 3, name: 'PG Connection Pool', description: 'Asyncpg pool with 10 max connections', value: 8.0, category: 'Database', source: 'manual', created_at: new Date().toISOString() }
-          ],
-          total: 50000,
-          page: 1,
-          limit: 10
-        },
-        instanceId: 'backend-a',
-        cacheStatus: 'bypass'
-      };
-    }
-    return { data: { success: true }, instanceId: 'backend-a', cacheStatus: 'bypass' };
+    return this._get('/api/cloudwatch/summary', normalizeCloudWatch);
   }
 }
 

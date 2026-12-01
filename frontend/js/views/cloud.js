@@ -5,7 +5,7 @@
 
 import { state } from '../state.js';
 import { api } from '../api.js';
-import { formatNumber, formatDuration, formatBytes, setText, showToast } from '../utils.js';
+import { formatNumber, formatDuration, formatBytes, setText, showToast, el, fmt, showError, clearError } from '../utils.js';
 
 export class CloudView {
   constructor() {
@@ -17,6 +17,7 @@ export class CloudView {
     this._render();
     this._setupListeners();
     this._subscribeState();
+    this.paint();
     this._checkAwsStatus();
   }
 
@@ -58,14 +59,9 @@ export class CloudView {
       <!-- State A: Local Simulation / Unavailable Outside AWS -->
       <div id="cloud-offline-state" class="card empty-state">
         <div class="empty-state-icon">📡</div>
-        <div class="empty-state-title">CloudWatch Telemetry Unavailable (Local Mode)</div>
+        <div class="empty-state-title">CloudWatch telemetry unavailable outside AWS</div>
         <div class="empty-state-desc">
-          You are currently running CloudPulse in local Docker / Development mode. CloudWatch metrics and ALB target groups activate automatically when deployed on AWS EC2 instances with the attached IAM Role.
-        </div>
-        <div style="margin-top: var(--space-4); display: flex; gap: var(--space-3);">
-          <button id="btn-simulate-aws" class="btn btn-primary btn-sm">
-            <span>👁 Preview AWS CloudWatch Dashboard</span>
-          </button>
+          No AWS data is available here. CloudWatch metrics and ALB target health appear only when the backend runs on AWS EC2 with the attached IAM Role and reports them.
         </div>
       </div>
 
@@ -78,7 +74,7 @@ export class CloudView {
               <span class="card-label">ALB Target Group Health</span>
               <h3 style="font-size: var(--font-base); margin-top: 2px;">elbv2:DescribeTargetHealth (Immediate Status)</h3>
             </div>
-            <span class="badge badge-status-2xx">tg-backend (2 Targets)</span>
+            <span id="cw-targets-badge" class="badge badge-instance-unknown">-</span>
           </div>
 
           <div class="table-responsive">
@@ -92,21 +88,8 @@ export class CloudView {
                   <th>Reason / Details</th>
                 </tr>
               </thead>
-              <tbody>
-                <tr>
-                  <td><code class="mono text-cyan">EC2-2 (App Tier)</code></td>
-                  <td class="mono">8001 (backend-a)</td>
-                  <td><span class="badge badge-status-2xx">HEALTHY</span></td>
-                  <td><code class="mono">/api/health</code></td>
-                  <td class="text-secondary">Target responded 200 OK within 5s</td>
-                </tr>
-                <tr>
-                  <td><code class="mono text-purple">EC2-2 (App Tier)</code></td>
-                  <td class="mono">8002 (backend-b)</td>
-                  <td><span class="badge badge-status-2xx">HEALTHY</span></td>
-                  <td><code class="mono">/api/health</code></td>
-                  <td class="text-secondary">Target responded 200 OK within 5s</td>
-                </tr>
+              <tbody id="cw-targets-body">
+                <tr><td colspan="5" class="text-muted" style="text-align: center;">-</td></tr>
               </tbody>
             </table>
           </div>
@@ -120,7 +103,7 @@ export class CloudView {
               <span class="card-label">EC2 CPU Utilization</span>
               <span class="badge badge-instance-unknown">AWS/EC2</span>
             </div>
-            <div id="cw-cpu" class="card-value">18.4%</div>
+            <div id="cw-cpu" class="card-value">-</div>
             <div class="card-subtext">5-min CloudWatch metric</div>
           </div>
 
@@ -130,7 +113,7 @@ export class CloudView {
               <span class="card-label">ALB RequestCount</span>
               <span class="badge badge-instance-unknown">AWS/ALB</span>
             </div>
-            <div id="cw-reqs" class="card-value">28,140</div>
+            <div id="cw-reqs" class="card-value">-</div>
             <div class="card-subtext">Sum over 5-min period</div>
           </div>
 
@@ -140,7 +123,7 @@ export class CloudView {
               <span class="card-label">TargetResponseTime</span>
               <span class="badge badge-instance-unknown">AWS/ALB</span>
             </div>
-            <div id="cw-target-time" class="card-value">0.024s</div>
+            <div id="cw-target-time" class="card-value">-</div>
             <div class="card-subtext">ALB average target latency</div>
           </div>
 
@@ -150,7 +133,7 @@ export class CloudView {
               <span class="card-label">Network Out</span>
               <span class="badge badge-instance-unknown">AWS/EC2</span>
             </div>
-            <div id="cw-network-out" class="card-value">4.2 MB</div>
+            <div id="cw-network-out" class="card-value">-</div>
             <div class="card-subtext">Outbound egress bytes</div>
           </div>
         </div>
@@ -159,16 +142,7 @@ export class CloudView {
   }
 
   _setupListeners() {
-    const btnSimulate = document.getElementById('btn-simulate-aws');
     const btnRefresh = document.getElementById('btn-refresh-cw');
-
-    if (btnSimulate) {
-      btnSimulate.addEventListener('click', () => {
-        document.getElementById('cloud-offline-state')?.classList.add('hidden');
-        document.getElementById('cloud-active-panel')?.classList.remove('hidden');
-        showToast('Displaying AWS CloudWatch preview metrics', 'info');
-      });
-    }
 
     if (btnRefresh) {
       btnRefresh.addEventListener('click', () => {
@@ -178,15 +152,53 @@ export class CloudView {
   }
 
   _subscribeState() {
-    this.unsubscribe = state.subscribe('cloudwatch', (cw) => {
-      if (cw && cw.isAwsAvailable) {
-        document.getElementById('cloud-offline-state')?.classList.add('hidden');
-        document.getElementById('cloud-active-panel')?.classList.remove('hidden');
-      }
+    this.unsubscribe = state.subscribe('cloudwatch', () => this.paint());
+  }
+
+  paint() {
+    this._applyState(state.get('cloudwatch'));
+  }
+
+  /**
+   * Show the AWS panel only when the backend reported real AWS data.
+   * Otherwise the "unavailable outside AWS" empty state stays visible.
+   */
+  _applyState(cw) {
+    const available = Boolean(cw && cw.isAwsAvailable);
+    document.getElementById('cloud-offline-state')?.classList.toggle('hidden', available);
+    document.getElementById('cloud-active-panel')?.classList.toggle('hidden', !available);
+    if (!available) return;
+
+    const sm = cw.summary || {};
+    setText('#cw-cpu', fmt(sm.cpu_utilization, { digits: 1, suffix: '%' }));
+    setText('#cw-reqs', formatNumber(sm.request_count));
+    setText('#cw-target-time', sm.target_response_time_s == null ? '-' : `${Number(sm.target_response_time_s).toFixed(3)}s`);
+    setText('#cw-network-out', formatBytes(sm.network_out_bytes));
+
+    const targets = Array.isArray(cw.targetHealth) ? cw.targetHealth : [];
+    setText('#cw-targets-badge', targets.length ? `${targets.length} Target${targets.length === 1 ? '' : 's'}` : '-');
+    const body = document.getElementById('cw-targets-body');
+    if (!body) return;
+    body.replaceChildren();
+    if (targets.length === 0) {
+      body.appendChild(el('tr', {}, el('td', { class: 'text-muted', style: 'text-align: center;', text: '-', attrs: { colspan: 5 } })));
+      return;
+    }
+    targets.forEach((t) => {
+      const health = String(t.state ?? t.health ?? t.status ?? '').toLowerCase();
+      const cls = health === 'healthy' ? 'badge-status-2xx' : health ? 'badge-status-5xx' : 'badge-instance-unknown';
+      body.appendChild(el('tr', {},
+        el('td', {}, el('code', { class: 'mono text-cyan', text: fmt(t.instance_id ?? t.id) })),
+        el('td', { class: 'mono', text: fmt(t.port) }),
+        el('td', {}, el('span', { class: `badge ${cls}`, text: fmt(health ? health.toUpperCase() : null) })),
+        el('td', {}, el('code', { class: 'mono', text: fmt(t.health_check_path ?? t.path) })),
+        el('td', { class: 'text-secondary', text: fmt(t.reason ?? t.description) })
+      ));
     });
   }
 
   async _checkAwsStatus() {
+    const offline = document.getElementById('cloud-offline-state');
     try {
       const res = await api.getCloudWatchSummary();
       if (res && res.data && res.data.is_aws) {
@@ -195,7 +207,14 @@ export class CloudView {
           summary: res.data.summary,
           targetHealth: res.data.targets
         });
+      } else {
+        state.update('cloudwatch', { isAwsAvailable: false, summary: null, targetHealth: [] });
       }
-    } catch (_) {}
+    } catch (err) {
+      if (offline) {
+        const desc = offline.querySelector('.empty-state-desc');
+        if (desc) desc.textContent = `Unable to query /api/cloudwatch/summary: ${err.message}`;
+      }
+    }
   }
 }

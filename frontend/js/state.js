@@ -1,7 +1,19 @@
 /**
  * CloudPulse Global Reactive State Management
  * Pure Vanilla JavaScript ES Module (Event Emitter Pattern)
+ *
+ * Rule: no invented values. Anything the backend has not reported yet is
+ * null (numbers) or 'unknown' (statuses) and renders as "-" in the UI.
  */
+
+/** Demo mode is opt-in per page load via ?demo=1 and is never persisted. */
+function readDemoFlag() {
+  try {
+    return new URLSearchParams(window.location.search).get('demo') === '1';
+  } catch (_) {
+    return false;
+  }
+}
 
 class StateStore {
   constructor() {
@@ -9,26 +21,28 @@ class StateStore {
       theme: localStorage.getItem('cp_theme') || 'dark',
       token: sessionStorage.getItem('cp_token') || '',
       isAuthenticated: Boolean(sessionStorage.getItem('cp_token')),
-      isDemoMode: false,
+      // True after a 401 / WS 4401 until a new token is saved. Stops polling and retries.
+      authRequired: false,
+      isDemoMode: readDemoFlag(),
       wsConnected: false,
       activeTab: window.location.hash.replace('#', '') || 'overview',
 
       // Overview / Cluster KPIs
       cluster: {
-        totalRequests: 0,
-        successRequests: 0,
-        failedRequests: 0,
-        rps: 0,
-        avgLatencyMs: 0,
-        minLatencyMs: 0,
-        maxLatencyMs: 0,
-        p95LatencyMs: 0,
-        activeBackendsCount: 0,
-        totalBackendsCount: 2,
-        dbStatus: 'healthy',
-        dbLatencyMs: 0,
-        redisStatus: 'healthy',
-        redisLatencyMs: 0,
+        totalRequests: null,
+        successRequests: null,
+        failedRequests: null,
+        rps: null,
+        avgLatencyMs: null,
+        minLatencyMs: null,
+        maxLatencyMs: null,
+        p95LatencyMs: null,
+        activeBackendsCount: null,
+        totalBackendsCount: null,
+        dbStatus: 'unknown',
+        dbLatencyMs: null,
+        redisStatus: 'unknown',
+        redisLatencyMs: null,
         activeLoadTest: null
       },
 
@@ -39,7 +53,7 @@ class StateStore {
       requests: {
         items: [],
         totalSampled: 0,
-        totalGlobal: 0,
+        totalGlobal: null,
         isPaused: false,
         filterStatus: 'all',
         filterInstance: 'all',
@@ -51,43 +65,43 @@ class StateStore {
       // Database Telemetry
       database: {
         appMetrics: {
-          totalQueries: 0,
-          successCount: 0,
-          failureCount: 0,
-          avgDurationMs: 0,
-          slowQueriesCount: 0,
-          operations: { select: 0, insert: 0, update: 0, delete: 0 },
+          totalQueries: null,
+          successCount: null,
+          failureCount: null,
+          avgDurationMs: null,
+          slowQueriesCount: null,
+          operations: { select: null, insert: null, update: null, delete: null },
           slowQueriesList: []
         },
         pgNative: {
-          activeConnections: 0,
-          transactionsCommitted: 0,
-          transactionsRolledBack: 0,
-          blocksHit: 0,
-          blocksRead: 0,
-          cacheHitRatioPct: 99.8,
-          tuplesReturned: 0
+          activeConnections: null,
+          transactionsCommitted: null,
+          transactionsRolledBack: null,
+          blocksHit: null,
+          blocksRead: null,
+          cacheHitRatioPct: null,
+          tuplesReturned: null
         }
       },
 
       // Redis Cache Telemetry
       cache: {
         appMetrics: {
-          hits: 0,
-          misses: 0,
-          bypasses: 0,
-          hitRatioPct: 0,
-          avgResponseTimeMs: 0,
-          cachedKeysCount: 0
+          hits: null,
+          misses: null,
+          bypasses: null,
+          hitRatioPct: null,
+          avgResponseTimeMs: null,
+          cachedKeysCount: null
         },
         redisNative: {
-          version: '7.2',
-          usedMemoryHuman: '14.2M',
-          peakMemoryHuman: '18.5M',
-          connectedClients: 2,
-          totalKeyspaceHits: 0,
-          totalKeyspaceMisses: 0,
-          evictedKeys: 0
+          version: null,
+          usedMemoryHuman: null,
+          peakMemoryHuman: null,
+          connectedClients: null,
+          totalKeyspaceHits: null,
+          totalKeyspaceMisses: null,
+          evictedKeys: null
         }
       },
 
@@ -96,13 +110,8 @@ class StateStore {
         currentRun: null,
         history: [],
         comparisonGroup: null,
-        allowlist: [
-          '/api/health',
-          '/api/data',
-          '/api/data/cached',
-          '/api/data/uncached',
-          '/api/test-records'
-        ]
+        config: null,
+        selectedCompareIds: []
       },
 
       // AWS CloudWatch (unavailable locally, populated on AWS)
@@ -114,6 +123,35 @@ class StateStore {
     };
 
     this.subscribers = new Map();
+    this._dirtyKeys = new Set();
+    this._rafId = null;
+    this._lastFlushAt = 0;
+  }
+
+  _scheduleThrottledNotify(key) {
+    this._dirtyKeys.add(key);
+    if (this._rafId !== null) return;
+
+    const tick = () => {
+      const now = performance.now();
+      if (now - this._lastFlushAt < 1000) {
+        this._rafId = requestAnimationFrame(tick);
+        return;
+      }
+      this._rafId = null;
+      this._lastFlushAt = now;
+      const keys = Array.from(this._dirtyKeys);
+      this._dirtyKeys.clear();
+      keys.forEach((k) => this._notify(k, this.state[k]));
+      this._notify('*', this.state);
+    };
+
+    if (typeof requestAnimationFrame === 'function') {
+      this._rafId = requestAnimationFrame(tick);
+    } else {
+      this._notify(key, this.state[key]);
+      this._notify('*', this.state);
+    }
   }
 
   /**
@@ -132,6 +170,10 @@ class StateStore {
    */
   set(key, value) {
     this.state[key] = value;
+    if (['cluster', 'instances', 'requests', 'database', 'cache'].includes(key)) {
+      this._scheduleThrottledNotify(key);
+      return;
+    }
     this._notify(key, value);
     this._notify('*', this.state);
   }
@@ -144,6 +186,10 @@ class StateStore {
       this.state[key] = { ...this.state[key], ...partialUpdate };
     } else {
       this.state[key] = partialUpdate;
+    }
+    if (['cluster', 'instances', 'requests', 'database', 'cache'].includes(key)) {
+      this._scheduleThrottledNotify(key);
+      return;
     }
     this._notify(key, this.state[key]);
     this._notify('*', this.state);
@@ -169,19 +215,33 @@ class StateStore {
   }
 
   /**
-   * Set authentication token
+   * Set authentication token. A non-empty token ends the "auth required" state.
    */
   setToken(token) {
     if (token) {
       sessionStorage.setItem('cp_token', token);
       this.state.token = token;
       this.state.isAuthenticated = true;
+      this.state.authRequired = false;
     } else {
       sessionStorage.removeItem('cp_token');
       this.state.token = '';
       this.state.isAuthenticated = false;
     }
     this._notify('auth', { token: this.state.token, isAuthenticated: this.state.isAuthenticated });
+    this._notify('*', this.state);
+  }
+
+  /**
+   * Flag that authentication is required. Returns true only for the FIRST caller,
+   * so toast + modal happen exactly once per auth cycle (no stacked toasts).
+   */
+  markAuthRequired() {
+    if (this.state.authRequired) return false;
+    this.state.authRequired = true;
+    this._notify('authRequired', true);
+    this._notify('*', this.state);
+    return true;
   }
 
   /**

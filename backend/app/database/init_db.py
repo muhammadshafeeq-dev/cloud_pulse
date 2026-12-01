@@ -5,9 +5,10 @@ from __future__ import annotations
 import logging
 import random
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 
-from backend.app.database.session import create_engine_pool, async_session_factory
+from backend.app.core.config import settings
+from backend.app.database.session import async_session_factory, close_engine_pool, create_engine_pool
 from backend.app.models.base import Base
 # Import models so metadata knows about them
 from backend.app.models.test_record import TestRecord  # noqa: F401
@@ -21,12 +22,12 @@ CATEGORIES = [
     "Storage", "Security", "Monitoring", "Analytics",
 ]
 
-SEED_COUNT = 50_000
 BATCH_SIZE = 5_000
 
 
-async def init_database() -> None:
-    """Create all tables and seed test_records if empty."""
+async def init_database(seed_count: int | None = None) -> int:
+    """Create all tables and seed test_records if empty. Returns rows inserted."""
+    target_count = seed_count if seed_count is not None else settings.SEED_RECORD_COUNT
     engine = create_engine_pool()
 
     # Create tables
@@ -44,14 +45,18 @@ async def init_database() -> None:
 
         if count > 0:
             logger.info("test_records already has %d rows — skipping seed.", count)
-            return
+            return 0
 
-        logger.info("Seeding %d test_records …", SEED_COUNT)
+        if target_count <= 0:
+            logger.info("SEED_RECORD_COUNT=%d — skipping seed.", target_count)
+            return 0
+
+        logger.info("Seeding %d test_records …", target_count)
         rng = random.Random(42)  # deterministic seed
 
-        for batch_start in range(0, SEED_COUNT, BATCH_SIZE):
+        for batch_start in range(0, target_count, BATCH_SIZE):
             rows = []
-            for i in range(batch_start, min(batch_start + BATCH_SIZE, SEED_COUNT)):
+            for i in range(batch_start, min(batch_start + BATCH_SIZE, target_count)):
                 cat = CATEGORIES[i % len(CATEGORIES)]
                 rows.append(
                     {
@@ -69,4 +74,5 @@ async def init_database() -> None:
             await session.flush()
 
         await session.commit()
-        logger.info("Seeded %d test_records successfully.", SEED_COUNT)
+        logger.info("Seeded %d test_records successfully.", target_count)
+        return target_count

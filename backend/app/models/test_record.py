@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from sqlalchemy import (
-    Column, Integer, String, Text, Float, DateTime, Index,
+    Column, Integer, String, Text, Float, DateTime,
     func,
 )
 
@@ -25,8 +25,4 @@ class TestRecord(Base):
         server_default=func.now(),
         onupdate=func.now(),
         nullable=True,
-    )
-
-    __table_args__ = (
-        Index("ix_test_records_category", "category"),
     )

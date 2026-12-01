@@ -1,28 +1,35 @@
 /**
  * CloudPulse Live Requests View (Section C)
- * Real-time tabular request feed with instance badges, latency indicators & filters
+ * Real-time tabular request feed with instance badges, sorting, pagination & filters
  */
 
 import { state } from '../state.js';
-import { formatDuration, formatTime, getInstanceMeta, createElement } from '../utils.js';
+import { formatDuration, formatTime, getInstanceMeta, el, fmt, debounce } from '../utils.js';
 
 export class RequestsView {
   constructor() {
     this.container = document.getElementById('view-requests');
-    this.unsubscribe = null;
+    this.unsubscribeReqs = null;
+    this.unsubscribeInst = null;
+    this.sortField = 'ts';
+    this.sortAsc = false;
   }
 
   mount() {
     this._render();
     this._setupListeners();
     this._subscribeState();
-    this._refreshTable();
+    this.paint();
   }
 
   unmount() {
-    if (this.unsubscribe) {
-      this.unsubscribe();
-      this.unsubscribe = null;
+    if (this.unsubscribeReqs) {
+      this.unsubscribeReqs();
+      this.unsubscribeReqs = null;
+    }
+    if (this.unsubscribeInst) {
+      this.unsubscribeInst();
+      this.unsubscribeInst = null;
     }
   }
 
@@ -39,7 +46,7 @@ export class RequestsView {
           <p class="section-subtitle">Real-time sampled telemetry dispatched across backend targets</p>
         </div>
         <div style="display: flex; align-items: center; gap: var(--space-3);">
-          <span id="req-sampling-badge" class="badge badge-instance-unknown">Showing 0 of 0 requests</span>
+          <span id="req-sampling-badge" class="badge badge-instance-unknown">Showing 0 of 0 requests (sampled)</span>
           <button id="btn-toggle-pause" class="btn btn-secondary btn-sm">
             <span id="btn-pause-text">⏸ Pause Stream</span>
           </button>
@@ -52,12 +59,10 @@ export class RequestsView {
       <!-- Filters & Search Toolbar -->
       <div class="card" style="padding: var(--space-4); margin-bottom: var(--space-4);">
         <div style="display: flex; flex-wrap: wrap; gap: var(--space-4); align-items: center; justify-content: space-between;">
-          <!-- Search input -->
           <div style="flex: 1; min-width: 240px;">
             <input id="req-search" type="text" class="form-input" style="width: 100%;" placeholder="Search by Path, Request ID, or Run ID..." />
           </div>
 
-          <!-- Status Filter -->
           <div style="display: flex; align-items: center; gap: var(--space-2);">
             <label class="form-label" for="req-filter-status" style="margin: 0;">Status:</label>
             <select id="req-filter-status" class="form-select" style="padding: var(--space-1) var(--space-3);">
@@ -68,13 +73,10 @@ export class RequestsView {
             </select>
           </div>
 
-          <!-- Instance Filter -->
           <div style="display: flex; align-items: center; gap: var(--space-2);">
             <label class="form-label" for="req-filter-instance" style="margin: 0;">Instance:</label>
             <select id="req-filter-instance" class="form-select" style="padding: var(--space-1) var(--space-3);">
               <option value="all">All Backends</option>
-              <option value="backend-a">backend-a</option>
-              <option value="backend-b">backend-b</option>
             </select>
           </div>
         </div>
@@ -85,25 +87,29 @@ export class RequestsView {
         <table class="table">
           <thead>
             <tr>
-              <th>Timestamp</th>
+              <th data-sort="ts" style="cursor:pointer;">Timestamp ↕</th>
               <th>Request ID</th>
-              <th>Backend Target</th>
-              <th>Method</th>
+              <th data-sort="instance_id" style="cursor:pointer;">Backend Target ↕</th>
+              <th data-sort="method" style="cursor:pointer;">Method ↕</th>
               <th>Path</th>
-              <th>Status</th>
-              <th>Latency</th>
+              <th data-sort="status" style="cursor:pointer;">Status ↕</th>
+              <th data-sort="duration_ms" style="cursor:pointer;">Latency ↕</th>
               <th>Cache</th>
               <th>DB Status</th>
+              <th>Run ID</th>
             </tr>
           </thead>
-          <tbody id="table-requests-body">
-            <tr>
-              <td colspan="9" style="text-align: center; color: var(--text-muted); padding: var(--space-6);">
-                Waiting for incoming workload traffic... (Polls and WebSocket live stream)
-              </td>
-            </tr>
-          </tbody>
+          <tbody id="table-requests-body"></tbody>
         </table>
+      </div>
+
+      <!-- Pagination Bar -->
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-top: var(--space-4);">
+        <span id="req-page-info" style="font-size: var(--font-xs); color: var(--text-secondary);">Page 1</span>
+        <div style="display: flex; gap: var(--space-2);">
+          <button id="btn-req-prev" class="btn btn-secondary btn-sm" disabled>Previous</button>
+          <button id="btn-req-next" class="btn btn-secondary btn-sm" disabled>Next Page</button>
+        </div>
       </div>
     `;
   }
@@ -114,55 +120,118 @@ export class RequestsView {
     const searchInput = document.getElementById('req-search');
     const statusSelect = document.getElementById('req-filter-status');
     const instanceSelect = document.getElementById('req-filter-instance');
+    const btnPrev = document.getElementById('btn-req-prev');
+    const btnNext = document.getElementById('btn-req-next');
 
     if (btnPause) {
       btnPause.addEventListener('click', () => {
         const reqState = state.get('requests');
-        const nextPaused = !reqState.isPaused;
-        state.update('requests', { isPaused: nextPaused });
-        const btnText = document.getElementById('btn-pause-text');
-        if (btnText) btnText.textContent = nextPaused ? '▶ Resume Stream' : '⏸ Pause Stream';
+        state.update('requests', { isPaused: !reqState.isPaused });
       });
     }
 
     if (btnClear) {
       btnClear.addEventListener('click', () => {
-        state.update('requests', { items: [], totalSampled: 0 });
-        this._refreshTable();
+        state.update('requests', { items: [], totalSampled: 0, page: 1 });
       });
     }
 
     if (searchInput) {
-      searchInput.addEventListener('input', (e) => {
-        state.update('requests', { searchQuery: e.target.value });
-        this._refreshTable();
-      });
+      const onSearch = debounce((val) => {
+        state.update('requests', { searchQuery: val, page: 1 });
+      }, 250);
+      searchInput.addEventListener('input', (e) => onSearch(e.target.value));
     }
 
     if (statusSelect) {
       statusSelect.addEventListener('change', (e) => {
-        state.update('requests', { filterStatus: e.target.value });
-        this._refreshTable();
+        state.update('requests', { filterStatus: e.target.value, page: 1 });
       });
     }
 
     if (instanceSelect) {
       instanceSelect.addEventListener('change', (e) => {
-        state.update('requests', { filterInstance: e.target.value });
-        this._refreshTable();
+        state.update('requests', { filterInstance: e.target.value, page: 1 });
       });
     }
+
+    if (btnPrev) {
+      btnPrev.addEventListener('click', () => {
+        const cur = state.get('requests').page || 1;
+        if (cur > 1) state.update('requests', { page: cur - 1 });
+      });
+    }
+
+    if (btnNext) {
+      btnNext.addEventListener('click', () => {
+        const cur = state.get('requests').page || 1;
+        state.update('requests', { page: cur + 1 });
+      });
+    }
+
+    this.container.querySelectorAll('th[data-sort]').forEach((th) => {
+      th.addEventListener('click', () => {
+        const field = th.dataset.sort;
+        if (this.sortField === field) {
+          this.sortAsc = !this.sortAsc;
+        } else {
+          this.sortField = field;
+          this.sortAsc = true;
+        }
+        this._refreshTable();
+      });
+    });
   }
 
   _subscribeState() {
-    this.unsubscribe = state.subscribe('requests', () => {
-      this._refreshTable();
-    });
+    this.unsubscribeReqs = state.subscribe('requests', () => this.paint());
+    this.unsubscribeInst = state.subscribe('instances', () => this._syncInstanceFilterOptions());
+  }
+
+  paint() {
+    this._restoreControls();
+    this._syncInstanceFilterOptions();
+    this._refreshTable();
+  }
+
+  _restoreControls() {
+    const reqState = state.get('requests');
+    const searchInput = document.getElementById('req-search');
+    const statusSelect = document.getElementById('req-filter-status');
+    const instanceSelect = document.getElementById('req-filter-instance');
+    const btnText = document.getElementById('btn-pause-text');
+
+    if (searchInput && searchInput.value !== (reqState.searchQuery || '')) {
+      searchInput.value = reqState.searchQuery || '';
+    }
+    if (statusSelect) statusSelect.value = reqState.filterStatus || 'all';
+    if (instanceSelect) instanceSelect.value = reqState.filterInstance || 'all';
+    if (btnText) btnText.textContent = reqState.isPaused ? '▶ Resume Stream' : '⏸ Pause Stream';
+  }
+
+  _syncInstanceFilterOptions() {
+    const instanceSelect = document.getElementById('req-filter-instance');
+    if (!instanceSelect) return;
+
+    const reqState = state.get('requests');
+    const selected = reqState.filterInstance || 'all';
+    const instances = Object.keys(state.get('instances') || {});
+
+    const allOpt = el('option', { value: 'all' }, 'All Backends');
+    const opts = [allOpt, ...instances.map((id) => el('option', { value: id }, getInstanceMeta(id).label))];
+    instanceSelect.replaceChildren(...opts);
+
+    if (selected === 'all' || instances.includes(selected)) {
+      instanceSelect.value = selected;
+    }
   }
 
   _refreshTable() {
     const tbody = document.getElementById('table-requests-body');
     const badgeSampling = document.getElementById('req-sampling-badge');
+    const pageInfo = document.getElementById('req-page-info');
+    const btnPrev = document.getElementById('btn-req-prev');
+    const btnNext = document.getElementById('btn-req-next');
     if (!tbody) return;
 
     const reqState = state.get('requests');
@@ -170,14 +239,16 @@ export class RequestsView {
     const query = (reqState.searchQuery || '').toLowerCase();
     const filterStatus = reqState.filterStatus || 'all';
     const filterInstance = reqState.filterInstance || 'all';
+    const pageSize = reqState.pageSize || 15;
+    let page = reqState.page || 1;
 
-    // Update sampling indicator (Section 4.2)
     if (badgeSampling) {
-      badgeSampling.textContent = `Showing ${items.length} of ${reqState.totalGlobal || items.length} requests (sampled)`;
+      const shown = reqState.shown ?? items.length;
+      const totalGlobal = reqState.totalGlobal ?? items.length;
+      badgeSampling.textContent = `Showing ${shown} of ${totalGlobal} (sampled)`;
     }
 
-    // Apply client filters
-    const filtered = items.filter(req => {
+    const filtered = items.filter((req) => {
       if (query) {
         const matchPath = req.path && req.path.toLowerCase().includes(query);
         const matchId = req.request_id && req.request_id.toLowerCase().includes(query);
@@ -186,7 +257,8 @@ export class RequestsView {
       }
 
       if (filterStatus !== 'all') {
-        const status = Number(req.status || 200);
+        if (req.status === null || req.status === undefined) return false;
+        const status = Number(req.status);
         if (filterStatus === '2xx' && (status < 200 || status >= 300)) return false;
         if (filterStatus === '4xx' && (status < 400 || status >= 500)) return false;
         if (filterStatus === '5xx' && status < 500) return false;
@@ -194,95 +266,81 @@ export class RequestsView {
 
       if (filterInstance !== 'all') {
         const inst = String(req.instance_id || '').toLowerCase();
-        if (!inst.includes(filterInstance)) return false;
+        if (!inst.includes(filterInstance.toLowerCase())) return false;
       }
 
       return true;
     });
 
-    if (filtered.length === 0) {
-      tbody.innerHTML = `
-        <tr>
-          <td colspan="9" style="text-align: center; color: var(--text-muted); padding: var(--space-6);">
-            ${items.length === 0 ? 'No requests logged yet. Trigger traffic or run a load test.' : 'No requests match the active filter criteria.'}
-          </td>
-        </tr>
-      `;
+    // Sort
+    const dir = this.sortAsc ? 1 : -1;
+    const sorted = [...filtered].sort((a, b) => {
+      const va = this.sortField === 'ts' ? Date.parse(a.ts || a.timestamp || '') || 0 : (a[this.sortField] ?? '');
+      const vb = this.sortField === 'ts' ? Date.parse(b.ts || b.timestamp || '') || 0 : (b[this.sortField] ?? '');
+      if (va < vb) return -1 * dir;
+      if (va > vb) return 1 * dir;
+      return 0;
+    });
+
+    const totalPages = Math.max(1, Math.ceil(sorted.length / pageSize));
+    if (page > totalPages) page = totalPages;
+    const startIdx = (page - 1) * pageSize;
+    const paged = sorted.slice(startIdx, startIdx + pageSize);
+
+    if (pageInfo) pageInfo.textContent = `Page ${page} of ${totalPages} (${sorted.length} matching)`;
+    if (btnPrev) btnPrev.disabled = page <= 1;
+    if (btnNext) btnNext.disabled = page >= totalPages;
+
+    if (paged.length === 0) {
+      const emptyMsg = items.length === 0
+        ? 'No requests logged yet. Trigger traffic or run a load test.'
+        : 'No requests match the active filter criteria.';
+      tbody.replaceChildren(
+        el('tr', {}, el('td', { attrs: { colspan: 10 }, style: 'text-align: center; color: var(--text-muted); padding: var(--space-6);', text: emptyMsg }))
+      );
       return;
     }
 
-    // Construct table rows securely using DOM API (no innerHTML with untrusted data)
-    tbody.innerHTML = '';
-    filtered.slice(0, 100).forEach(req => {
-      const tr = document.createElement('tr');
+    tbody.replaceChildren(
+      ...paged.map((req) => {
+        const meta = getInstanceMeta(req.instance_id);
+        const method = req.method ? String(req.method).toUpperCase() : '-';
+        const statusCode = req.status !== null && req.status !== undefined ? Number(req.status) : null;
+        let statusClass = 'badge-instance-unknown';
+        if (statusCode !== null) {
+          if (statusCode >= 500) statusClass = 'badge-status-5xx';
+          else if (statusCode >= 400) statusClass = 'badge-status-4xx';
+          else statusClass = 'badge-status-2xx';
+        }
 
-      // Timestamp
-      const tdTime = createElement('td', 'mono', formatTime(req.timestamp || req.ts || Date.now()));
-      tr.appendChild(tdTime);
+        const durMs = req.duration_ms;
+        let durCls = 'mono';
+        if (durMs !== null && durMs !== undefined) {
+          if (durMs > 200) durCls += ' text-danger';
+          else if (durMs > 50) durCls += ' text-warning';
+          else durCls += ' text-success';
+        }
 
-      // Request ID
-      const tdId = createElement('td');
-      const codeId = createElement('code', 'mono text-cyan', (req.request_id || 'req-unknown').substring(0, 8));
-      tdId.appendChild(codeId);
-      tr.appendChild(tdId);
+        const cStatus = req.cache_status ? String(req.cache_status).toUpperCase() : '-';
+        let cClass = 'badge-cache-bypass';
+        if (cStatus === 'HIT') cClass = 'badge-cache-hit';
+        else if (cStatus === 'MISS') cClass = 'badge-cache-miss';
 
-      // Backend Instance Target
-      const tdInst = createElement('td');
-      const meta = getInstanceMeta(req.instance_id);
-      const spanInst = createElement('span', `badge ${meta.badgeClass}`, meta.label);
-      tdInst.appendChild(spanInst);
-      tr.appendChild(tdInst);
-
-      // Method
-      const tdMethod = createElement('td');
-      const method = (req.method || 'GET').toUpperCase();
-      const spanMethod = createElement('span', `badge badge-method-${method.toLowerCase()}`, method);
-      tdMethod.appendChild(spanMethod);
-      tr.appendChild(tdMethod);
-
-      // Path
-      const tdPath = createElement('td');
-      const codePath = createElement('code', 'mono', req.path || '/api/data');
-      tdPath.appendChild(codePath);
-      tr.appendChild(tdPath);
-
-      // Status
-      const tdStatus = createElement('td');
-      const statusCode = Number(req.status || 200);
-      let statusClass = 'badge-status-2xx';
-      if (statusCode >= 400 && statusCode < 500) statusClass = 'badge-status-4xx';
-      if (statusCode >= 500) statusClass = 'badge-status-5xx';
-      const spanStatus = createElement('span', `badge ${statusClass}`, String(statusCode));
-      tdStatus.appendChild(spanStatus);
-      tr.appendChild(tdStatus);
-
-      // Latency with color indicator
-      const tdDur = createElement('td', 'mono');
-      const durMs = Number(req.duration_ms || 0);
-      tdDur.textContent = formatDuration(durMs);
-      if (durMs > 200) tdDur.className += ' text-danger';
-      else if (durMs > 50) tdDur.className += ' text-warning';
-      else tdDur.className += ' text-success';
-      tr.appendChild(tdDur);
-
-      // Cache Status
-      const tdCache = createElement('td');
-      const cStatus = (req.cache_status || 'BYPASS').toUpperCase();
-      let cClass = 'badge-cache-bypass';
-      if (cStatus === 'HIT') cClass = 'badge-cache-hit';
-      if (cStatus === 'MISS') cClass = 'badge-cache-miss';
-      const spanCache = createElement('span', `badge ${cClass}`, cStatus);
-      tdCache.appendChild(spanCache);
-      tr.appendChild(tdCache);
-
-      // DB Status
-      const tdDb = createElement('td');
-      const dbStatus = req.db_status || 'N/A';
-      const spanDb = createElement('span', 'mono text-muted', dbStatus);
-      tdDb.appendChild(spanDb);
-      tr.appendChild(tdDb);
-
-      tbody.appendChild(tr);
-    });
+        return el(
+          'tr',
+          {},
+          el('td', { class: 'mono', text: formatTime(req.timestamp ?? req.ts) }),
+          el('td', {}, el('code', { class: 'mono text-cyan', text: req.request_id ? String(req.request_id).substring(0, 8) : '-' })),
+          el('td', {}, el('span', { class: `badge ${meta.badgeClass}`, text: meta.label })),
+          el('td', {}, el('span', { class: `badge badge-method-${method.toLowerCase().replace(/[^a-z]/g, '')}`, text: method })),
+          el('td', {}, el('code', { class: 'mono', text: fmt(req.path) })),
+          el('td', {}, el('span', { class: `badge ${statusClass}`, text: statusCode !== null ? String(statusCode) : '-' })),
+          el('td', { class: durCls, text: formatDuration(durMs) }),
+          el('td', {}, el('span', { class: `badge ${cClass}`, text: cStatus })),
+          el('td', {}, el('span', { class: 'mono text-muted', text: fmt(req.db_status) })),
+          el('td', {}, el('code', { class: 'mono text-muted', text: req.run_id ? String(req.run_id).substring(0, 8) : '-' }))
+        );
+      })
+    );
   }
 }
